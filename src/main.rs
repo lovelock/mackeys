@@ -11,7 +11,8 @@ mod types;
 
 use anyhow::Result;
 
-const SUBCOMMANDS: &str = "run (default) | setup | doctor | start | stop | status | devices | dump | vscode | uninstall";
+const SUBCOMMANDS: &str =
+    "run (default) | setup | doctor | start | stop | status | devices | dump | vscode | uninstall";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();

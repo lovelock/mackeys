@@ -45,11 +45,10 @@ pub enum OutputSel {
     /// Macro: emit each combo transiently, in order, on the trigger press
     /// (Toshy use-case: the Electron Alt-F19 hack for VSCode wordwise).
     /// Kernel autorepeats of the trigger replay the sequence.
+    #[allow(dead_code)]
     Seq(Vec<Combo>),
     /// Swallow the key entirely (e.g. Cmd+H).
     Ignore,
-    /// Matches but emits nothing special — identical to no rule matching.
-    Pass,
 }
 
 /// One rule. Semantics: first-match-wins across `[rules]` ordering.

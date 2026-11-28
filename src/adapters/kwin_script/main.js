@@ -1,6 +1,18 @@
 function notifyMackeys(window){
-    // Guard: window may be null when the task switcher dialog has focus
-    if (!window) { return; }
+    // No active window (desktop, task switcher, all windows closed) must be
+    // reported explicitly; otherwise the daemon keeps a stale app/context.
+    if (!window) {
+        callDBus(
+            "org.mackeys.Daemon",
+            "/org/mackeys/Daemon",
+            "org.mackeys.Daemon",
+            "NotifyActiveWindow",
+            "",
+            "",
+            ""
+        );
+        return;
+    }
     var caption = window.caption || "UNDEF";
     var resourceClass = window.resourceClass || "UNDEF";
     var resourceName = window.resourceName || "UNDEF";

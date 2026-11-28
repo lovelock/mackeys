@@ -1,8 +1,8 @@
 //! Engine scenario tests (Task 2 of the core plan + later additions).
 //! Pure: no evdev, no uinput — events in, commands out.
 
-use super::{apply, code_map, shutdown, DeviceState};
-use crate::types::{Act, Ctx, Combo, Kb, Out, OutputSel, Rule, RuleSet};
+use super::{DeviceState, apply, shutdown};
+use crate::types::{Act, Combo, Ctx, Kb, Out, OutputSel, Rule, RuleSet};
 
 fn act(code: u16, value: i32) -> Act {
     Act { code, value }
@@ -16,13 +16,7 @@ fn combo(mods: &[u16], key: Option<u16>) -> Combo {
 }
 
 /// Drive acts through a fresh state, collecting all Out commands.
-fn drive(
-    kb: Kb,
-    swap: bool,
-    ctx: Ctx,
-    rules: &RuleSet,
-    acts: &[Act],
-) -> Vec<super::Out> {
+fn drive(kb: Kb, swap: bool, ctx: Ctx, rules: &RuleSet, acts: &[Act]) -> Vec<super::Out> {
     drive_app(kb, swap, ctx, None, rules, acts)
 }
 
@@ -46,16 +40,28 @@ fn drive_app(
 fn shutdown_releases_tracked_and_ends_with_release_all() {
     let mut st = DeviceState::default();
     // hold cmd (physical 56), press+hold Z
-    apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Gui, &RuleSet::default(), None);
-    apply(&mut st, act(44, 1), Kb::Windows, true, Ctx::Gui, &RuleSet::default(), None);
+    apply(
+        &mut st,
+        act(56, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &RuleSet::default(),
+        None,
+    );
+    apply(
+        &mut st,
+        act(44, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &RuleSet::default(),
+        None,
+    );
     let out = shutdown(&mut st);
     assert!(out.contains(&Out::Key(44, 0)), "held combo key released");
     assert!(out.contains(&Out::Key(97, 0)), "held output mod released");
     assert!(matches!(out.last(), Some(Out::ReleaseAll)));
-}
-
-fn _wins_placeholder(ds: Ctx) -> Kb {
-    Kb::Windows
 }
 
 fn rule_set(rules: Vec<Rule>) -> RuleSet {
@@ -163,10 +169,10 @@ fn gui_family_rewrite_shows_option_scan() {
     // flows through the modmap: the exercised path is that held cmd yields
     // R_CTRL on output and the letter key re-emits unchanged.
     let acts = [
-        act(56, 1),  // physical lalt (cmd) down -> R_CTRL down
-        act(44, 1),  // Z down
-        act(44, 0),  // Z up
-        act(56, 0),  // cmd up
+        act(56, 1), // physical lalt (cmd) down -> R_CTRL down
+        act(44, 1), // Z down
+        act(44, 0), // Z up
+        act(56, 0), // cmd up
     ];
     let expected = [
         super::Out::Key(97, 1),
@@ -236,9 +242,8 @@ fn resume_after_combo_release() {
     let mut saw_after_x = Vec::new();
     let mut it = got.iter().peekable();
     for ev in got.iter() {
-        match ev {
-            super::Out::Key(45, 0) => break, // stop after X release
-            _ => {}
+        if let super::Out::Key(45, 0) = ev {
+            break; // stop after X release
         }
         saw_after_x.push(*ev);
         let _ = it.next();
@@ -290,10 +295,16 @@ fn combo_rule_stream_shape() {
     ];
     let got = drive(Kb::Windows, true, Ctx::Gui, &rs, &acts);
     // must NOT contain a second 97 press on C press
-    let press97: Vec<_> = got.iter().filter(|e| matches!(e, super::Out::Key(97, 1))).collect();
+    let press97: Vec<_> = got
+        .iter()
+        .filter(|e| matches!(e, super::Out::Key(97, 1)))
+        .collect();
     assert_eq!(press97.len(), 1, "R_CTRL pressed exactly once");
-    let pressC = got.iter().filter(|e| matches!(e, super::Out::Key(46, 1))).count();
-    assert_eq!(pressC, 1);
+    let press_c = got
+        .iter()
+        .filter(|e| matches!(e, super::Out::Key(46, 1)))
+        .count();
+    assert_eq!(press_c, 1);
 }
 
 // ---- T5: terminal family via the real compiled table ----
@@ -309,13 +320,20 @@ fn term_cmd_c_yields_ctrl_shift_c() {
     ];
     let got = drive(Kb::Windows, true, Ctx::Terminal, &rules, &acts);
     // stream shape: R_CTRL down, LSHIFT down, C down, C up, LSHIFT up, R_CTRL up
-    let shift_before_c = got.iter().take_while(
-        |e| !(matches!(e, Out::Key(46, 1)))).any(|e| matches!(e, Out::Key(42, 1)));
-    let shift_after_c = got.iter().skip_while(
-        |e| !matches!(e, Out::Key(46, 0))).any(|e| matches!(e, Out::Key(42, 0)));
+    let shift_before_c = got
+        .iter()
+        .take_while(|e| !(matches!(e, Out::Key(46, 1))))
+        .any(|e| matches!(e, Out::Key(42, 1)));
+    let shift_after_c = got
+        .iter()
+        .skip_while(|e| !matches!(e, Out::Key(46, 0)))
+        .any(|e| matches!(e, Out::Key(42, 0)));
     assert!(shift_before_c, "SHIFT must be pressed before C");
     assert!(shift_after_c, "SHIFT must be released after C");
-    assert!(got.iter().any(|e| matches!(e, Out::Key(42, 1))), "ctrl+shift present");
+    assert!(
+        got.iter().any(|e| matches!(e, Out::Key(42, 1))),
+        "ctrl+shift present"
+    );
 }
 
 #[test]
@@ -327,7 +345,13 @@ fn passthrough_ctrl_space_every_context_and_kb() {
     for kb in [Kb::Windows, Kb::Apple] {
         for ctx in [Ctx::Gui, Ctx::Terminal] {
             let got = drive(kb, true, ctx, &crate::map::compile(kb, ctx, &cfg), &acts);
-            let keys: Vec<(u16, i32)> = got.iter().filter_map(|o| match o { Out::Key(c, v) => Some((*c, *v)), _ => None }).collect();
+            let keys: Vec<(u16, i32)> = got
+                .iter()
+                .filter_map(|o| match o {
+                    Out::Key(c, v) => Some((*c, *v)),
+                    _ => None,
+                })
+                .collect();
             assert_eq!(keys, expected_keys, "kb={kb:?} ctx={ctx:?}");
         }
     }
@@ -336,9 +360,21 @@ fn passthrough_ctrl_space_every_context_and_kb() {
 #[test]
 fn active_ctx_resolution() {
     use crate::engine::active_ctx;
-    assert_eq!(active_ctx(Some(Ctx::Terminal), Some(Ctx::Gui)), Ctx::Terminal, "explicit user override wins");
-    assert_eq!(active_ctx(None, Some(Ctx::Terminal)), Ctx::Terminal, "adapter report");
-    assert_eq!(active_ctx(None, None), Ctx::Gui, "desktop==GUI default (spec §8)");
+    assert_eq!(
+        active_ctx(Some(Ctx::Terminal), Some(Ctx::Gui)),
+        Ctx::Terminal,
+        "explicit user override wins"
+    );
+    assert_eq!(
+        active_ctx(None, Some(Ctx::Terminal)),
+        Ctx::Terminal,
+        "adapter report"
+    );
+    assert_eq!(
+        active_ctx(None, None),
+        Ctx::Gui,
+        "desktop==GUI default (spec §8)"
+    );
     assert_eq!(active_ctx(Some(Ctx::Gui), None), Ctx::Gui);
 }
 
@@ -359,18 +395,41 @@ fn tab_cycle_sticky() {
     let pos_check = |cond: &dyn Fn(&Out) -> bool, from: usize, to: usize| -> bool {
         got[from..to].iter().any(cond)
     };
-    let first_tab_up = got.iter().position(|e| matches!(e, Out::Key(15, 0))).unwrap();
-    let second_tab_down = got.iter().rposition(|e| matches!(e, Out::Key(15, 1))).unwrap();
-    assert!(second_tab_down > first_tab_up, "two-cycle order: taps alternate down/up");
+    let first_tab_up = got
+        .iter()
+        .position(|e| matches!(e, Out::Key(15, 0)))
+        .unwrap();
+    let second_tab_down = got
+        .iter()
+        .rposition(|e| matches!(e, Out::Key(15, 1)))
+        .unwrap();
     assert!(
-        !pos_check(&|e| matches!(e, Out::Key(56, 0)), first_tab_up, second_tab_down),
+        second_tab_down > first_tab_up,
+        "two-cycle order: taps alternate down/up"
+    );
+    assert!(
+        !pos_check(
+            &|e| matches!(e, Out::Key(56, 0)),
+            first_tab_up,
+            second_tab_down
+        ),
         "ALT must stay held between TAB taps (sticky bind)"
     );
     // forward cycle per tap: two TAB presses, each with 15 down
-    assert_eq!(got.iter().filter(|e| matches!(e, Out::Key(15, 1))).count(), 2);
+    assert_eq!(
+        got.iter().filter(|e| matches!(e, Out::Key(15, 1))).count(),
+        2
+    );
     // R_CTRL(97) released when ALT took over (no Ctrl+Alt+Tab to apps)
-    let tab_press_1 = got.iter().position(|e| matches!(e, Out::Key(15, 1))).unwrap();
-    assert!(got[..tab_press_1].iter().any(|e| matches!(e, Out::Key(97, 0))));
+    let tab_press_1 = got
+        .iter()
+        .position(|e| matches!(e, Out::Key(15, 1)))
+        .unwrap();
+    assert!(
+        got[..tab_press_1]
+            .iter()
+            .any(|e| matches!(e, Out::Key(97, 0)))
+    );
     // ALT released exactly once, after cmd release
     assert_eq!(
         got.iter().filter(|e| matches!(e, Out::Key(56, 0))).count(),
@@ -378,11 +437,18 @@ fn tab_cycle_sticky() {
     );
     // second tab tap must NOT re-press R_CTRL (that would be Ctrl+Tab)
     assert!(
-        !pos_check(&|e| matches!(e, Out::Key(97, 1)), first_tab_up, second_tab_down),
+        !pos_check(
+            &|e| matches!(e, Out::Key(97, 1)),
+            first_tab_up,
+            second_tab_down
+        ),
         "2nd tab tap must NOT synthesize Ctrl+Tab (C1)"
     );
     // and after the whole run, exactly one R_CTRL press (at cmd down) — no res on repeat taps
-    assert_eq!(got.iter().filter(|e| matches!(e, Out::Key(97, 1))).count(), 1);
+    assert_eq!(
+        got.iter().filter(|e| matches!(e, Out::Key(97, 1))).count(),
+        1
+    );
 }
 
 #[test]
@@ -391,9 +457,11 @@ fn double_tap_cmd_space_never_makes_ctrl_space() {
     let cfg = crate::map::config::Config::parse_toml("").expect("default config");
     let rules = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
     let acts = [
-        act(56, 1),  // cmd -> 97
-        act(57, 1), act(57, 0),  // Space tap ok
-        act(57, 1), act(57, 0),  // 2nd tap
+        act(56, 1), // cmd -> 97
+        act(57, 1),
+        act(57, 0), // Space tap ok
+        act(57, 1),
+        act(57, 0), // 2nd tap
         act(56, 0),
     ];
     let got = drive(Kb::Windows, true, Ctx::Gui, &rules, &acts);
@@ -404,9 +472,16 @@ fn double_tap_cmd_space_never_makes_ctrl_space() {
         );
     }
     // strong assertion: no 97 press at all except at cmd down
-    assert_eq!(got.iter().filter(|e| matches!(e, Out::Key(97, 1))).count(), 1, "R_CTRL never re-pressed on repeat taps");
+    assert_eq!(
+        got.iter().filter(|e| matches!(e, Out::Key(97, 1))).count(),
+        1,
+        "R_CTRL never re-pressed on repeat taps"
+    );
     // and every space tap produced exactly one space press
-    assert_eq!(got.iter().filter(|e| matches!(e, Out::Key(57, 1))).count(), 2);
+    assert_eq!(
+        got.iter().filter(|e| matches!(e, Out::Key(57, 1))).count(),
+        2
+    );
 }
 
 // ---- T6: release_held keeps sticky bound mods (context-switch path) ----
@@ -415,8 +490,24 @@ fn release_held_keeps_bound_sticky_releases_combo_key() {
     let cfg = crate::map::config::Config::parse_toml("").expect("default config");
     let rules = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
     let mut st = DeviceState::default();
-    apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Gui, &rules, None);
-    apply(&mut st, act(15, 1), Kb::Windows, true, Ctx::Gui, &rules, None);
+    apply(
+        &mut st,
+        act(56, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        None,
+    );
+    apply(
+        &mut st,
+        act(15, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        None,
+    );
     let out = super::release_held(&mut st);
     assert!(out.contains(&Out::Key(15, 0)), "combo key released");
     assert!(
@@ -424,7 +515,15 @@ fn release_held_keeps_bound_sticky_releases_combo_key() {
         "bound sticky mod untouched by release_held"
     );
     // later cmd release still releases the bound output
-    let out2 = apply(&mut st, act(56, 0), Kb::Windows, true, Ctx::Gui, &rules, None);
+    let out2 = apply(
+        &mut st,
+        act(56, 0),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        None,
+    );
     assert!(
         out2.iter().any(|e| matches!(e, Out::Key(56, 0))),
         "bound mod released on input release"
@@ -437,30 +536,41 @@ fn teardown_releases() {
     let cfg = crate::map::config::Config::parse_toml("").expect("default config");
     let rules = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
     let acts = [
-        act(56, 1),  // cmd -> 97
-        act(46, 1),  // C: ctrl+shift+c — shift(42) pressed fresh (own released? 97 kept: in combo)
-        act(46, 0),  // C release -> shift released, ctrl released (non-sticky)
+        act(56, 1), // cmd -> 97
+        act(46, 1), // C: ctrl+shift+c — shift(42) pressed fresh (own released? 97 kept: in combo)
+        act(46, 0), // C release -> shift released, ctrl released (non-sticky)
         act(56, 0),
     ];
     let got = drive(Kb::Windows, true, Ctx::Terminal, &rules, &acts);
-    let c_up = got.iter().position(|e| matches!(e, Out::Key(46, 0))).unwrap();
+    let c_up = got
+        .iter()
+        .position(|e| matches!(e, Out::Key(46, 0)))
+        .unwrap();
     let after = &got[c_up..];
-    assert!(after.iter().any(|e| matches!(e, Out::Key(42, 0))), "shift released after key");
-    assert!(after.iter().any(|e| matches!(e, Out::Key(29, 0))), "fresh-pinned L_CTRL released at combo end");
+    assert!(
+        after.iter().any(|e| matches!(e, Out::Key(42, 0))),
+        "shift released after key"
+    );
+    assert!(
+        after.iter().any(|e| matches!(e, Out::Key(29, 0))),
+        "fresh-pinned L_CTRL released at combo end"
+    );
     // own mod (R_CTRL) was already released at combo START (Toshy own-mod rules)
     // and cmd release emits nothing more for 97 (already handled at combo start)
     assert!(
         !after.iter().any(|e| matches!(e, Out::Key(97, 0))),
         "no duplicate R_CTRL release trusted to auto_released bookkeeping"
     );
-    assert!(got.iter().filter(|e| matches!(e, Out::Key(97, 0))).count() == 1,
-        "R_CTRL released exactly once overall");
+    assert!(
+        got.iter().filter(|e| matches!(e, Out::Key(97, 0))).count() == 1,
+        "R_CTRL released exactly once overall"
+    );
 }
 
 // ---- C2 regression: default config reaches Terminal for konsole ----
 #[test]
 fn default_config_terminal_classes_reach_terminal_ctx() {
-    use crate::adapters::{is_terminal, WindowReport};
+    use crate::adapters::{WindowReport, is_terminal};
     let cfg = crate::map::config::Config::parse_toml("").expect("empty TOML = full defaults");
     assert!(
         !cfg.targets.terminal_classes.is_empty(),
@@ -475,8 +585,24 @@ fn default_config_terminal_classes_reach_terminal_ctx() {
     // engine path: with ctx=Terminal resolved from that report, cmd+c is shift-protected
     let rules = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
     let mut st = DeviceState::default();
-    let _ = apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Terminal, &rules, None);
-    let out = apply(&mut st, act(46, 1), Kb::Windows, true, Ctx::Terminal, &rules, None);
+    let _ = apply(
+        &mut st,
+        act(56, 1),
+        Kb::Windows,
+        true,
+        Ctx::Terminal,
+        &rules,
+        None,
+    );
+    let out = apply(
+        &mut st,
+        act(46, 1),
+        Kb::Windows,
+        true,
+        Ctx::Terminal,
+        &rules,
+        None,
+    );
     assert!(
         out.iter().any(|e| matches!(e, Out::Key(42, 1))),
         "shift must be synthesized in terminal ctx (SIGINT protection)"
@@ -497,17 +623,38 @@ fn app_scoped_rules_only_match_matching_app() {
             output: OutputSel::Combo(combo(&[29], Some(41))),
         }],
     };
-    let got = drive_app(Kb::Windows, true, Ctx::Gui, Some("firefox"), &rules, &[
-        act(56, 1), act(41, 1), act(41, 0), act(56, 0),
-    ]);
-    assert!(!got.iter().any(|e| matches!(e, Out::Key(29, 1))), "firefox must not get ctrl+grave");
-    let got = drive_app(Kb::Windows, true, Ctx::Gui, Some("code"), &rules, &[
-        act(56, 1), act(41, 1), act(41, 0), act(56, 0),
-    ]);
-    assert!(got.iter().any(|e| matches!(e, Out::Key(29, 1))), "vscode gets ctrl+grave");
-    let got = drive_app(Kb::Windows, true, Ctx::Gui, Some("Code - Insiders"), &rules, &[
-        act(56, 1), act(41, 1),
-    ]);
+    let got = drive_app(
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        Some("firefox"),
+        &rules,
+        &[act(56, 1), act(41, 1), act(41, 0), act(56, 0)],
+    );
+    assert!(
+        !got.iter().any(|e| matches!(e, Out::Key(29, 1))),
+        "firefox must not get ctrl+grave"
+    );
+    let got = drive_app(
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        Some("code"),
+        &rules,
+        &[act(56, 1), act(41, 1), act(41, 0), act(56, 0)],
+    );
+    assert!(
+        got.iter().any(|e| matches!(e, Out::Key(29, 1))),
+        "vscode gets ctrl+grave"
+    );
+    let got = drive_app(
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        Some("Code - Insiders"),
+        &rules,
+        &[act(56, 1), act(41, 1)],
+    );
     assert!(got.iter().any(|e| matches!(e, Out::Key(29, 1))));
 }
 
@@ -526,18 +673,61 @@ fn seq_output_emits_and_replays() {
         }],
     };
     let mut st = DeviceState::default();
-    let got: Vec<Out> = super::apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Gui, &rules, Some("code"));
+    let got: Vec<Out> = super::apply(
+        &mut st,
+        act(56, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        Some("code"),
+    );
     assert!(got.contains(&Out::Key(97, 1)));
-    let got: Vec<Out> = super::apply(&mut st, act(105, 1), Kb::Windows, true, Ctx::Gui, &rules, Some("code"));
+    let got: Vec<Out> = super::apply(
+        &mut st,
+        act(105, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        Some("code"),
+    );
     let pressed = got.iter().filter(|e| matches!(e, Out::Key(_, 1))).count();
-    assert!(got.contains(&Out::Key(97, 0)), "own mod released before sequence");
+    assert!(
+        got.contains(&Out::Key(97, 0)),
+        "own mod released before sequence"
+    );
     assert!(got.contains(&Out::Key(105, 1)), "wordwise output emitted");
     assert!(pressed >= 4);
-    let got2: Vec<Out> = super::apply(&mut st, act(105, 2), Kb::Windows, true, Ctx::Gui, &rules, Some("code"));
+    let got2: Vec<Out> = super::apply(
+        &mut st,
+        act(105, 2),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        Some("code"),
+    );
     assert!(got2.contains(&Out::Key(105, 1)), "repeat replays sequence");
-    let got3: Vec<Out> = super::apply(&mut st, act(30, 1), Kb::Windows, true, Ctx::Gui, &rules, Some("code"));
+    let got3: Vec<Out> = super::apply(
+        &mut st,
+        act(30, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        Some("code"),
+    );
     assert!(got3.contains(&Out::Key(30, 1)));
-    let got4: Vec<Out> = super::apply(&mut st, act(30, 2), Kb::Windows, true, Ctx::Gui, &rules, Some("code"));
+    let got4: Vec<Out> = super::apply(
+        &mut st,
+        act(30, 2),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        Some("code"),
+    );
     assert!(got4.is_empty(), "plain repeats dropped");
 }
 
@@ -571,7 +761,183 @@ fn combo_output_key_differs_from_input() {
         "input key Q must NOT be forwarded when rule rewrites it, got {got:?}"
     );
     // release order: F4 up before ALT up
-    let f4up = got.iter().position(|e| matches!(e, Out::Key(62, 0))).unwrap();
-    let altup = got.iter().position(|e| matches!(e, Out::Key(56, 0))).unwrap();
+    let f4up = got
+        .iter()
+        .position(|e| matches!(e, Out::Key(62, 0)))
+        .unwrap();
+    let altup = got
+        .iter()
+        .position(|e| matches!(e, Out::Key(56, 0)))
+        .unwrap();
     assert!(f4up < altup);
+}
+
+#[test]
+fn shift_qualified_rule_matches() {
+    let rules = rule_set(vec![Rule {
+        id: "shift_rule".into(),
+        builtin: true,
+        sticky: false,
+        context: Ctx::Gui,
+        input: combo(&[97, 42], Some(15)),
+        apps: None,
+        output: OutputSel::Combo(combo(&[56, 42], Some(15))),
+    }]);
+    let got = drive(
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        &[act(56, 1), act(42, 1), act(15, 1)],
+    );
+    assert!(
+        got.contains(&Out::Key(56, 1)),
+        "rule with Shift in input.mods must match: {got:?}"
+    );
+}
+
+#[test]
+fn builtin_cmd_shift_tab_keeps_shift_held() {
+    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
+    let rules = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
+    let got = drive(
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        &[
+            act(56, 1), // Cmd -> R_CTRL
+            act(42, 1), // Shift
+            act(15, 1), // Tab
+        ],
+    );
+    let tab = got
+        .iter()
+        .position(|e| matches!(e, Out::Key(15, 1)))
+        .expect("tab pressed");
+    assert!(got.contains(&Out::Key(56, 1)), "Alt must be held: {got:?}");
+    assert!(
+        !got[..tab].contains(&Out::Key(42, 0)),
+        "Shift must stay held through Alt+Shift+Tab: {got:?}"
+    );
+}
+
+#[test]
+fn app_scoped_builtin_beats_generic_builtin() {
+    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
+    let rules = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
+    let got = drive_app(
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        Some("code"),
+        &rules,
+        &[act(56, 1), act(41, 1)],
+    );
+    assert!(
+        got.contains(&Out::Key(29, 1)),
+        "VSCode Cmd+` must emit Ctrl+`: {got:?}"
+    );
+    assert!(
+        !got.contains(&Out::Key(56, 1)),
+        "generic Alt+` rule must not shadow the app-scoped rule: {got:?}"
+    );
+}
+
+#[test]
+fn generic_builtin_applies_outside_vscode() {
+    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
+    let rules = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
+    let got = drive_app(
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        Some("firefox"),
+        &rules,
+        &[act(56, 1), act(41, 1)],
+    );
+    assert!(
+        got.contains(&Out::Key(56, 1)),
+        "outside VSCode Cmd+` stays Alt+`: {got:?}"
+    );
+    assert!(
+        !got.contains(&Out::Key(29, 1)),
+        "no Ctrl+` for Firefox: {got:?}"
+    );
+}
+
+#[test]
+fn release_held_releases_rule_output_key() {
+    let rules = rule_set(vec![Rule {
+        id: "cmd_q".into(),
+        builtin: true,
+        sticky: false,
+        context: Ctx::Gui,
+        input: combo(&[97], Some(16)),
+        apps: None,
+        output: OutputSel::Combo(combo(&[56], Some(62))),
+    }]);
+    let mut st = DeviceState::default();
+    apply(
+        &mut st,
+        act(56, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        None,
+    );
+    apply(
+        &mut st,
+        act(16, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        None,
+    );
+    let out = super::release_held(&mut st);
+    assert!(
+        out.contains(&Out::Key(62, 0)),
+        "context switch must release F4, not the input Q: {out:?}"
+    );
+    assert!(
+        !out.contains(&Out::Key(16, 0)),
+        "Q was never pressed: {out:?}"
+    );
+}
+
+#[test]
+fn user_rules_keep_priority_over_more_specific_builtins() {
+    let rules = rule_set(vec![
+        Rule {
+            id: "user:cmd+shift+tab".into(),
+            builtin: false,
+            sticky: false,
+            context: Ctx::Gui,
+            input: combo(&[97, 42], Some(15)),
+            apps: None,
+            output: OutputSel::Ignore,
+        },
+        Rule {
+            id: "cmd_shift_tab".into(),
+            builtin: true,
+            sticky: true,
+            context: Ctx::Gui,
+            input: combo(&[97, 42], Some(15)),
+            apps: None,
+            output: OutputSel::Combo(combo(&[56, 42], Some(15))),
+        },
+    ]);
+    let got = drive(
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &rules,
+        &[act(56, 1), act(42, 1), act(15, 1)],
+    );
+    assert!(
+        !got.iter().any(|e| matches!(e, Out::Key(15, 1))),
+        "user Ignore rule must win over the built-in: {got:?}"
+    );
 }

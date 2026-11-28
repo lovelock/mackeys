@@ -1,6 +1,5 @@
 //! Device enumeration + classification (spec §8: only letter-capable nodes).
 
-use crate::adapters;
 use evdev::Device;
 use std::path::PathBuf;
 
@@ -15,11 +14,7 @@ pub struct DeviceInfo {
 pub const SELF_VIRTUAL_NAME: &str = "mackeys virtual keyboard";
 
 /// Pure decision function (unit-tested): which devices mackeys takes over.
-pub fn classify(
-    name: Option<&str>,
-    has_letter_keys: bool,
-    excludes: &[String],
-) -> bool {
+pub fn classify(name: Option<&str>, has_letter_keys: bool, excludes: &[String]) -> bool {
     if !has_letter_keys {
         return false; // mice / consumer-control / system-control nodes stay native
     }
@@ -31,14 +26,19 @@ pub fn classify(
         // lab isolation hook: MACKEYS_TEST_GRAB lets a test rig grab its own
         // synthetic keyboard (name match) so the pipeline can be exercised
         // without touching the physical devices
-        if let Ok(pat) = std::env::var("MACKEYS_TEST_GRAB") {
-            if !pat.is_empty() && n.contains(&pat) {
-                return true;
-            }
+        if let Ok(pat) = std::env::var("MACKEYS_TEST_GRAB")
+            && !pat.is_empty()
+            && n.contains(&pat)
+        {
+            return true;
         }
         return false; // other remappers' virtual devices (XWayKeyz etc.) — no recursion
     }
-    if excludes.iter().any(|x| n.contains(x.as_str())) {
+    let n_lower = n.to_lowercase();
+    if excludes
+        .iter()
+        .any(|x| !x.is_empty() && n_lower.contains(&x.to_lowercase()))
+    {
         return false;
     }
     true
@@ -100,38 +100,122 @@ mod tests {
     fn classify_selects_real_keyboards_only() {
         assert!(classify(Some("BY Tech Gaming Keyboard"), true, &[]));
         assert!(classify(Some("YICHIP Wireless Device"), true, &[]));
-        assert!(!classify(Some("BY Tech Gaming Keyboard Consumer Control"), false, &[]));
+        assert!(!classify(
+            Some("BY Tech Gaming Keyboard Consumer Control"),
+            false,
+            &[]
+        ));
         assert!(!classify(Some("Logitech USB Receiver Mouse"), false, &[]));
-        assert!(!classify(Some("mackeys virtual keyboard"), true, &[]), "self device");
+        assert!(
+            !classify(Some("mackeys virtual keyboard"), true, &[]),
+            "self device"
+        );
         assert!(
             !classify(Some("XWayKeyz (virtual) Keyboard"), true, &[]),
             "other remappers' virtual devices are never grabbed"
         );
         assert!(
-            !classify(Some("BY Tech Gaming Keyboard"), true, &["Gaming".to_string()]),
+            !classify(
+                Some("BY Tech Gaming Keyboard"),
+                true,
+                &["Gaming".to_string()]
+            ),
             "exclude list"
+        );
+        assert!(
+            !classify(
+                Some("BY Tech Gaming Keyboard"),
+                true,
+                &["gaming".to_string()]
+            ),
+            "exclude list is case-insensitive"
         );
         assert!(!classify(None, true, &[]), "unnamed device refused");
     }
 
     #[test]
     fn is_terminal_matches_case_insensitively() {
-        use crate::adapters::{is_terminal, WindowReport};
+        use crate::adapters::{WindowReport, is_terminal};
         let classes = vec!["^konsole".to_string(), "ghostty".to_string()];
-        let konsole = WindowReport { caption: "shell".into(), resource_class: "org.kde.Konsole".into(), resource_name: "zsh".into() };
+        let konsole = WindowReport {
+            caption: "shell".into(),
+            resource_class: "org.kde.Konsole".into(),
+            resource_name: "zsh".into(),
+        };
         assert!(is_terminal(&konsole, &classes));
-        let konsole2 = WindowReport { caption: "shell".into(), resource_class: "".into(), resource_name: "Konsole".into() };
+        let konsole2 = WindowReport {
+            caption: "shell".into(),
+            resource_class: "".into(),
+            resource_name: "Konsole".into(),
+        };
         assert!(is_terminal(&konsole2, &classes));
-        let browser = WindowReport { caption: "GitHub".into(), resource_class: "chromium".into(), resource_name: "browser".into() };
+        let browser = WindowReport {
+            caption: "GitHub".into(),
+            resource_class: "chromium".into(),
+            resource_name: "browser".into(),
+        };
         assert!(!is_terminal(&browser, &classes));
-        let empty = WindowReport { caption: "".into(), resource_class: "".into(), resource_name: "".into() };
+        let empty = WindowReport {
+            caption: "".into(),
+            resource_class: "".into(),
+            resource_name: "".into(),
+        };
         assert!(!is_terminal(&empty, &classes));
+    }
+
+    #[test]
+    fn is_terminal_checks_name_even_when_class_is_non_empty() {
+        use crate::adapters::{WindowReport, is_terminal};
+        let classes = vec!["konsole".to_string()];
+        let report = WindowReport {
+            caption: "shell".into(),
+            resource_class: "org.example.GenericWindow".into(),
+            resource_name: "Konsole".into(),
+        };
+        assert!(
+            is_terminal(&report, &classes),
+            "resourceName must be checked in addition to resourceClass"
+        );
+    }
+
+    #[test]
+    fn is_terminal_does_not_trust_caption_when_class_or_name_exists() {
+        use crate::adapters::{WindowReport, is_terminal};
+        let classes = vec!["kitty".to_string()];
+        let report = WindowReport {
+            caption: "kitty documentation - browser".into(),
+            resource_class: "chromium".into(),
+            resource_name: "browser".into(),
+        };
+        assert!(
+            !is_terminal(&report, &classes),
+            "caption text must not turn a GUI window into a terminal"
+        );
+    }
+
+    #[test]
+    fn app_identity_combines_class_and_name() {
+        use crate::adapters::{WindowReport, app_identity};
+        let report = WindowReport {
+            caption: "Editor".into(),
+            resource_class: "Code".into(),
+            resource_name: "code".into(),
+        };
+        let identity = app_identity(&report).expect("identity");
+        assert_eq!(identity, "code code");
+
+        let empty = WindowReport {
+            caption: "".into(),
+            resource_class: "".into(),
+            resource_name: "".into(),
+        };
+        assert_eq!(app_identity(&empty), None);
     }
 
     #[test]
     fn window_report_is_the_interface_sharing_type() {
         // compile-level pin: adapters::WindowReport exists (FocusSource contract)
-        let r = adapters::WindowReport {
+        let r = crate::adapters::WindowReport {
             caption: "x".into(),
             resource_class: "y".into(),
             resource_name: "z".into(),

@@ -15,9 +15,9 @@ use super::devices::DeviceInfo;
 use crate::types::Act;
 use anyhow::{Context, Result};
 use evdev::{Device, EventType};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub enum LoopMsg {

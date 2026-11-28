@@ -21,6 +21,15 @@ pub fn config_path() -> Result<std::path::PathBuf> {
     Ok(user_config_dir().join("mackeys/config.toml"))
 }
 
+/// Adapter selected in the user's config, falling back to `auto` when the
+/// config is absent or unreadable.
+fn configured_adapter() -> String {
+    config_path()
+        .ok()
+        .and_then(|p| crate::map::config::load_config(&p).ok())
+        .map(|c| c.general.adapter)
+        .unwrap_or_else(|| "auto".into())
+}
 
 pub const DEFAULT_CONFIG_TOML: &str = r#"# mackeys 配置 — 默认值即作者偏好，只写需要覆盖的项
 [general]
@@ -28,10 +37,11 @@ pub const DEFAULT_CONFIG_TOML: &str = r#"# mackeys 配置 — 默认值即作者
 # adapter = "auto"                      # auto | kwin | gnome | none | windows
 # swap_caps_lctrl = true
 # disable_builtins = ["cmd_tab"]        # 按内置 id 关闭规则
-# exclude_devices = ["Gaming Keyboard"] # 按名排除设备
+# exclude_devices = ["Gaming Keyboard"] # 按名大小写不敏感子串排除设备
 
 [targets]
-terminal_classes = ["^konsole", "ghostty", "alacritty", "kitty", "wezterm", "foot"]
+terminal_classes = ["konsole", "ghostty", "alacritty", "kitty", "wezterm", "foot", "org.wezfurlong.wezterm", "rio"]
+# 窗口 class/name 的大小写不敏感子串匹配（都为空时回退 caption）；以 ! 开头表示排除
 
 [launcher]
 # cmd_space = "alt+space"               # Cmd+Space 去哪儿；"none" = 吞键
@@ -40,6 +50,7 @@ terminal_classes = ["^konsole", "ghostty", "alacritty", "kitty", "wezterm", "foo
 # input  = "cmd+w"
 # output = "ignore"
 # context = "gui"                        # gui | term | any
+# apps = ["code", "vscodium"]            # 可选：窗口 class/name 子串过滤
 "#;
 
 // ---------------- doctor pure helpers (used by doctor.rs) ----------------
@@ -97,10 +108,10 @@ pub fn user_config_dir_pub() -> std::path::PathBuf {
 }
 
 fn user_config_dir() -> std::path::PathBuf {
-    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
-        if !x.is_empty() {
-            return std::path::PathBuf::from(x);
-        }
+    if let Ok(x) = std::env::var("XDG_CONFIG_HOME")
+        && !x.is_empty()
+    {
+        return std::path::PathBuf::from(x);
     }
     let home = std::env::var("HOME").unwrap_or_default();
     std::path::PathBuf::from(home).join(".config")
@@ -138,11 +149,11 @@ pub fn setup() -> Result<()> {
 pub fn setup_with(args: &[String]) -> Result<()> {
     let dry = args.iter().any(|a| a == "--dry-run");
     let takeover = args.iter().any(|a| a == "--takeover");
-    do_setup(dry, takeover)
+    let no_vscode = args.iter().any(|a| a == "--no-vscode");
+    do_setup(dry, takeover, no_vscode)
 }
 
-fn do_setup(dry: bool, takeover: bool) -> Result<()> {
-    let no_vscode = std::env::args().any(|a| a == "--no-vscode");
+fn do_setup(dry: bool, takeover: bool, no_vscode: bool) -> Result<()> {
     println!("mackeys setup{}", if dry { " (dry-run)" } else { "" });
     if no_vscode {
         println!("vscode integration skipped (--no-vscode)");
@@ -184,16 +195,23 @@ fn do_setup(dry: bool, takeover: bool) -> Result<()> {
     } else if written && dry {
         println!("would write unit file: {}", unit_path.display());
     } else {
-        println!("already: unit file exists at {} (kept)", unit_path.display());
+        println!(
+            "already: unit file exists at {} (kept)",
+            unit_path.display()
+        );
     }
 
-    // 3. adapter install (auto detection; in hermetic env → none adapter)
+    // 3. adapter install (honours general.adapter; auto-detects when unset)
     if dry {
         println!("would install focus adapter");
-    } else if let Ok(adapter) = crate::adapters::best_for("auto") {
-        match adapter.install() {
-            Ok(()) => println!("focus adapter '{}' installed", adapter.id()),
-            Err(e) => tracing::warn!(error = %e, "adapter install failed (skipped)"),
+    } else {
+        let adapter_name = configured_adapter();
+        match crate::adapters::best_for(&adapter_name) {
+            Ok(adapter) => match adapter.install() {
+                Ok(()) => println!("focus adapter '{}' installed", adapter.id()),
+                Err(e) => tracing::warn!(error = %e, "adapter install failed (skipped)"),
+            },
+            Err(e) => tracing::warn!(error = %e, "configured adapter unavailable (skipped)"),
         }
     }
 
@@ -201,7 +219,9 @@ fn do_setup(dry: bool, takeover: bool) -> Result<()> {
     if dry {
         println!("would run: systemctl --user daemon-reload");
     } else {
-        let _ = std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status();
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
     }
 
     // 5. toshy takeover
@@ -244,8 +264,12 @@ pub fn doctor() -> Result<()> {
 }
 
 pub fn service_ctl(cmd: &str) -> Result<()> {
-    let _ = std::process::Command::new("systemctl").args(["--user", "daemon-reload"]).status();
-    let st = std::process::Command::new("systemctl").args(["--user", cmd, "mackeys"]).status()?;
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    let st = std::process::Command::new("systemctl")
+        .args(["--user", cmd, "mackeys"])
+        .status()?;
     if !st.success() {
         anyhow::bail!("systemctl --user {cmd} mackeys failed");
     }
@@ -256,7 +280,7 @@ pub fn uninstall() -> Result<()> {
     let _ = std::process::Command::new("systemctl")
         .args(["--user", "disable", "--now", "mackeys"])
         .status();
-    if let Ok(adapter) = crate::adapters::best_for("auto") {
+    if let Ok(adapter) = crate::adapters::best_for(&configured_adapter()) {
         let _ = adapter.uninstall();
     }
     let _ = vscode::revert(&user_config_dir());
@@ -276,7 +300,11 @@ pub fn devices() -> Result<()> {
     let infos = crate::daemon::devices::scan(&[])?;
     println!("device inventory:");
     for i in &infos {
-        println!("  {:10} {}", if i.managed { "[managed]" } else { "[native ]" }, i.name);
+        println!(
+            "  {:10} {}",
+            if i.managed { "[managed]" } else { "[native ]" },
+            i.name
+        );
     }
     Ok(())
 }

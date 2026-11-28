@@ -14,10 +14,10 @@ use input::LoopMsg;
 use sink::Sink;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use crate::engine::{apply, shutdown, DeviceState};
+use crate::engine::{DeviceState, apply, shutdown};
 use crate::types::{Act, Ctx, Kb, Out, RuleSet};
 
 /// Atomic<Ctx> carrier for the event loop.
@@ -31,7 +31,13 @@ impl AtomicCtx {
         }
     }
     pub fn set(&self, c: Ctx) {
-        self.0.store(match c { Ctx::Terminal => 1, _ => 0 }, Ordering::Relaxed);
+        self.0.store(
+            match c {
+                Ctx::Terminal => 1,
+                _ => 0,
+            },
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -70,7 +76,15 @@ pub fn run(args: &[String]) -> anyhow::Result<()> {
     let per_device_kb: BTreeMap<String, u8> = cfg
         .per_device
         .iter()
-        .map(|(name, kind)| (name.clone(), match kind.as_str() { "apple" => 1, _ => 0 }))
+        .map(|(name, kind)| {
+            (
+                name.clone(),
+                match kind.as_str() {
+                    "apple" => 1,
+                    _ => 0,
+                },
+            )
+        })
         .collect();
 
     run_daemon(
@@ -110,15 +124,17 @@ pub fn run_daemon(
     let (tx, rx) = mpsc::channel::<LoopMsg>();
     let stop = Arc::new(AtomicBool::new(false));
     let ctx = Arc::new(AtomicCtx::default());
-    let cur_report: Arc<Mutex<Option<crate::adapters::WindowReport>>> =
-        Arc::new(Mutex::new(None));
+    // App identity used by app-scoped rules. Kept separate from the raw focus
+    // report so the hot Act path only clones one short string.
+    let cur_app: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     // signal handling: SIGINT/SIGTERM set the stop flag; main loop observes it.
     signal_hook::flag::register(signal_hook::consts::SIGINT, stop.clone())?;
     signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone())?;
 
     // device_kbs shared with the background enumerator
-    let device_kbs: Arc<Mutex<BTreeMap<u8, (Kb, bool)>>> = Arc::new(Mutex::new(Default::default()));
+    let device_kbs: Arc<Mutex<BTreeMap<usize, (Kb, bool)>>> =
+        Arc::new(Mutex::new(Default::default()));
     let enumerator = Enumerator::new(
         tx.clone(),
         excludes.clone(),
@@ -126,10 +142,16 @@ pub fn run_daemon(
         default_kb,
         default_swap,
         device_kbs.clone(),
+        stop.clone(),
     );
 
     // kernel uevent watcher — REAL device add/remove events
-    crate::daemon::udevwatch::spawn_watcher(tx.clone(), stop.clone())?;
+    if let Err(e) = crate::daemon::udevwatch::spawn_watcher(tx.clone(), stop.clone()) {
+        tracing::warn!(
+            error = %e,
+            "uevent watcher unavailable — falling back to periodic device scans"
+        );
+    }
 
     // focus adapter (replaceable component, spec §4). Never fatal (incident:
     // boot-time KWin-not-ready crash-loop left the keyboard unmapped).
@@ -182,13 +204,14 @@ pub fn run_daemon(
         let en = enumerator.clone();
         std::thread::Builder::new()
             .name("mackeys-enum-init".into())
-            .spawn(move || { en.scan_once(); })
+            .spawn(move || {
+                en.scan_once();
+            })
             .ok();
     }
 
     let mut sink = Sink::new()?;
     let mut states: BTreeMap<usize, DeviceState> = BTreeMap::new();
-    let mut sigtick = 0u64;
     let mut next_heartbeat = Instant::now() + Duration::from_secs(HEARTBEAT_SECS);
     let mut next_scan_fallback = Instant::now() + Duration::from_secs(SCAN_FALLBACK_SECS);
     let mut acts_since_tick = 0u64;
@@ -214,14 +237,18 @@ pub fn run_daemon(
                     let en = enumerator.clone();
                     std::thread::Builder::new()
                         .name("mackeys-enum-fallback".into())
-                        .spawn(move || { en.scan_once(); })
+                        .spawn(move || {
+                            en.scan_once();
+                        })
                         .ok();
                 }
                 if now >= next_heartbeat {
                     next_heartbeat = now + Duration::from_secs(HEARTBEAT_SECS);
                     tracing::info!(
                         keys = acts_since_tick,
-                        threads = std::fs::read_dir("/proc/self/task").map(|d| d.count()).unwrap_or_default(),
+                        threads = std::fs::read_dir("/proc/self/task")
+                            .map(|d| d.count())
+                            .unwrap_or_default(),
                         "heartbeat (100s wall-clock; keys>0 means events ARE arriving)"
                     );
                     acts_since_tick = 0;
@@ -242,14 +269,15 @@ pub fn run_daemon(
                 let en = enumerator.clone();
                 std::thread::Builder::new()
                     .name("mackeys-enum".into())
-                    .spawn(move || { en.scan_once(); })
+                    .spawn(move || {
+                        en.scan_once();
+                    })
                     .ok();
                 next_scan_fallback = now + Duration::from_secs(SCAN_FALLBACK_SECS);
             }
             LoopMsg::Focus(report) => {
-                if let Some(r) = &report {
-                    *cur_report.lock().unwrap() = Some(r.clone());
-                }
+                let app = report.as_ref().and_then(crate::adapters::app_identity);
+                *cur_app.lock().unwrap() = app;
                 let term = report
                     .as_ref()
                     .map(|r| crate::adapters::is_terminal(r, &terminal_classes));
@@ -258,40 +286,53 @@ pub fn run_daemon(
                     is_terminal = ?term,
                     "FOCUS-report"
                 );
-                let newctx = if term.unwrap_or(false) { Ctx::Terminal } else { Ctx::Gui };
+                let newctx = if term.unwrap_or(false) {
+                    Ctx::Terminal
+                } else {
+                    Ctx::Gui
+                };
                 if ctx.get() != newctx {
                     for (tag, st) in states.iter_mut() {
                         let outv = crate::engine::release_held(st);
                         tracing::debug!(tag, cmds = outv.len(), "context switch teardown");
                         emit(&mut sink, outv);
                     }
-                    let app = report.as_ref().map(|r| r.resource_class.clone()).unwrap_or_default();
-                    tracing::info!(kind = if newctx == Ctx::Terminal { "terminal" } else { "gui" }, app, "context change");
+                    let app = report
+                        .as_ref()
+                        .map(|r| format!("{} / {}", r.resource_class, r.resource_name))
+                        .unwrap_or_default();
+                    tracing::info!(
+                        kind = if newctx == Ctx::Terminal {
+                            "terminal"
+                        } else {
+                            "gui"
+                        },
+                        app,
+                        "context change"
+                    );
                     ctx.set(newctx);
                 }
             }
             LoopMsg::Act(tag, act) => {
                 acts_since_tick += 1;
                 let ctx_now = ctx.get();
-                let rules = match ctx_now { Ctx::Terminal => &rules_term, _ => &rules_gui };
+                let rules = match ctx_now {
+                    Ctx::Terminal => &rules_term,
+                    _ => &rules_gui,
+                };
                 let state = states.entry(tag).or_default();
                 let (kb, swap) = device_kbs
                     .lock()
                     .unwrap()
-                    .get(&(tag as u8))
+                    .get(&tag)
                     .copied()
                     .unwrap_or((default_kb, default_swap));
-                // NOTE: single guard — never lock the same mutex twice in one
-                // expression (temporary guards live to end-of-statement; the
-                // double-lock here was a self-deadlock, root cause of every
-                // "keyboard mute" incident: first keypress while no focus
-                // report had arrived yet).
+                // NOTE: single guard, cloned before `apply` — never lock the
+                // same mutex twice in one expression (the old double-lock was
+                // the root cause of the keyboard-mute incident).
                 let cur_app = {
-                    let guard = cur_report.lock().unwrap();
-                    match guard.as_ref() {
-                        Some(r) => Some(r.resource_class.clone()),
-                        None => None,
-                    }
+                    let guard = cur_app.lock().unwrap();
+                    guard.clone()
                 };
                 let outv = apply(state, act, kb, swap, ctx_now, rules, cur_app.as_deref());
                 emit(&mut sink, outv);
@@ -302,6 +343,15 @@ pub fn run_daemon(
                 }
                 states.remove(&tag);
                 enumerator.release_tag(tag);
+                // A new device may already have appeared at the same event
+                // node while the old reader was still shutting down.
+                let en = enumerator.clone();
+                std::thread::Builder::new()
+                    .name("mackeys-enum-eof".into())
+                    .spawn(move || {
+                        en.scan_once();
+                    })
+                    .ok();
             }
         }
     }

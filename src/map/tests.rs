@@ -44,8 +44,20 @@ fn unknown_tokens_error() {
 }
 
 #[test]
+fn combo_parser_is_case_insensitive() {
+    let combo = crate::map::config::parse_combo_str("Cmd+Shift+C").expect("parse");
+    assert_eq!(
+        combo,
+        crate::types::Combo {
+            mods: vec![97, 42],
+            key: Some(46)
+        }
+    );
+}
+
+#[test]
 fn no_builtin_intercepts_ctrl_space() {
-    use crate::map::{build_builtins, LauncherSpec};
+    use crate::map::builtins::{LauncherSpec, build_builtins};
     for kb in [Kb::Windows, Kb::Apple] {
         for ctx in [Ctx::Gui, Ctx::Terminal] {
             let launcher = LauncherSpec::Combo(crate::map::config::default_launcher());
@@ -63,7 +75,7 @@ fn no_builtin_intercepts_ctrl_space() {
 
 #[test]
 fn compile_orders_users_first_and_honors_disable() {
-    use crate::map::config::{default_launcher, Config, UserRule};
+    use crate::map::config::{Config, UserRule};
     let cfg = Config {
         general: crate::map::config::General {
             kbtype_default: "windows".into(),
@@ -72,7 +84,9 @@ fn compile_orders_users_first_and_honors_disable() {
             disable_builtins: vec!["cmd_h".into()],
             exclude_devices: vec![],
         },
-        targets: crate::map::config::Targets { terminal_classes: vec![] },
+        targets: crate::map::config::Targets {
+            terminal_classes: vec![],
+        },
         launcher: crate::map::config::Launcher {
             cmd_space: String::new(), // default Alt+Space
         },
@@ -91,4 +105,19 @@ fn compile_orders_users_first_and_honors_disable() {
     assert!(!gui.rules.iter().any(|r| r.id == "cmd_h"));
     // cmd_space exists (launcher default)
     assert!(gui.rules.iter().any(|r| r.id == "cmd_space"));
+}
+
+#[test]
+fn every_generated_builtin_id_is_disableable() {
+    use crate::map::builtins::{BUILTIN_IDS, LauncherSpec, build_builtins};
+    for ctx in [Ctx::Gui, Ctx::Terminal] {
+        let launcher = LauncherSpec::Combo(crate::map::config::default_launcher());
+        for rule in build_builtins(Kb::Windows, ctx, &launcher) {
+            assert!(
+                BUILTIN_IDS.contains(&rule.id.as_str()),
+                "generated builtin '{}' missing from BUILTIN_IDS",
+                rule.id
+            );
+        }
+    }
 }
