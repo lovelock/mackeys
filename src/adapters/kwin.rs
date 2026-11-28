@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 
 pub const BUS_NAME: &str = "org.mackeys.Daemon";
 pub const OBJ_PATH: &str = "/org/mackeys/Daemon";
-pub const IFACE_NAME: &str = "org.mackeys.Daemon";
 
 pub const SCRIPT_ID: &str = "mackeys-focus";
 pub const SCRIPT_NAME_META: &str = include_str!("kwin_script/metadata.json");
@@ -20,12 +19,22 @@ pub struct KwinAdapter {
 fn kpackagetool_cmd() -> Option<&'static str> {
     ["kpackagetool6", "kpackagetool5"]
         .iter()
-        .find(|c| std::process::Command::new(c).arg("--help").output().map(|o| o.status.success() || true).unwrap_or(false))
+        .find(|c| {
+            std::process::Command::new(c)
+                .arg("--help")
+                .output()
+                .map(|o| o.status.success() || true)
+                .unwrap_or(false)
+        })
         .copied()
 }
 
 fn kwriteconfig_cmd() -> &'static str {
-    if std::process::Command::new("kwriteconfig6").arg("--help").output().is_ok() {
+    if std::process::Command::new("kwriteconfig6")
+        .arg("--help")
+        .output()
+        .is_ok()
+    {
         "kwriteconfig6"
     } else {
         "kwriteconfig5"
@@ -54,13 +63,20 @@ impl Notifier {
         resource_class: String,
         resource_name: String,
     ) {
-        let report = WindowReport {
-            caption,
-            resource_class,
-            resource_name,
+        let empty = caption.is_empty() && resource_class.is_empty() && resource_name.is_empty();
+        let no_data =
+            caption == "NO_DATA" && resource_class == "NO_DATA" && resource_name == "NO_DATA";
+        let report = if empty || no_data {
+            None
+        } else {
+            Some(WindowReport {
+                caption,
+                resource_class,
+                resource_name,
+            })
         };
-        *self.current.lock().unwrap() = Some(report.clone());
-        let _ = self.tx.send(Some(report));
+        *self.current.lock().unwrap() = report.clone();
+        let _ = self.tx.send(report);
     }
 
     /// Enquiry interface: what did the last focus report look like (faecal?
@@ -75,17 +91,9 @@ impl Notifier {
 }
 
 impl KwinAdapter {
-    fn script_dir(&self) -> Result<std::path::PathBuf> {
-        let home = std::env::var("HOME").context("no HOME")?;
-        let dir = std::path::PathBuf::from(home)
-            .join(".local/share/kwin/scripts")
-            .join(SCRIPT_ID);
-        Ok(dir)
-    }
-
     fn kwin_dbus_call(&self, method: &str, arg: Option<&str>) -> Result<Option<String>> {
         use zbus::blocking::Connection;
-        let con = Connection::session()?;
+        let _con = Connection::session()?;
         // KWin's scripting object exposes org.kde.kwin.Scripting on /Scripting
         let svc = if method.starts_with("reconfigure") {
             ("org.kde.KWin", "/KWin", "org.kde.KWin")
@@ -94,19 +102,22 @@ impl KwinAdapter {
         };
         let (svc, path, iface) = (svc.0, svc.1, svc.2);
         let msg = match arg {
-            Some(a) => format!(
-                "busctl call --user {svc} {path} {iface} {method} s \"{a}\""
-            ),
+            Some(a) => format!("busctl call --user {svc} {path} {iface} {method} s \"{a}\""),
             None => format!("busctl call --user {svc} {path} {iface} {method}"),
         };
-        let out = std::process::Command::new("sh").arg("-c").arg(&msg).output()?;
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&msg)
+            .output()?;
         if !out.status.success() {
             anyhow::bail!(
                 "kwin dbus {method} failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
         }
-        Ok(Some(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+        Ok(Some(
+            String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        ))
     }
 
     /// Ground-truth loaded check (shared with doctor via pure query).
@@ -156,10 +167,10 @@ impl super::FocusSource for KwinAdapter {
         }
 
         // remove old (ignore failure), then install
-        let _ = std::process::Command::new(&kp)
+        let _ = std::process::Command::new(kp)
             .args(["-t", "KWin/Script", "-r", SCRIPT_ID])
             .output();
-        let out = std::process::Command::new(&kp)
+        let out = std::process::Command::new(kp)
             .args(["-t", "KWin/Script", "-i"])
             .arg(&zip_path)
             .output()?;
@@ -173,10 +184,15 @@ impl super::FocusSource for KwinAdapter {
         tracing::info!("kwin adapter: script installed via {kp}.");
 
         // enable persistently
-        let _ = std::process::Command::new(&kw)
+        let _ = std::process::Command::new(kw)
             .args([
-                "--file", "kwinrc", "--group", "Plugins", "--key",
-                &format!("{SCRIPT_ID}Enabled"), "true",
+                "--file",
+                "kwinrc",
+                "--group",
+                "Plugins",
+                "--key",
+                &format!("{SCRIPT_ID}Enabled"),
+                "true",
             ])
             .output();
 
@@ -210,8 +226,13 @@ impl super::FocusSource for KwinAdapter {
         {
             let _ = std::process::Command::new(kw)
                 .args([
-                    "--file", "kwinrc", "--group", "Plugins", "--key",
-                    &format!("{SCRIPT_ID}Enabled"), "false",
+                    "--file",
+                    "kwinrc",
+                    "--group",
+                    "Plugins",
+                    "--key",
+                    &format!("{SCRIPT_ID}Enabled"),
+                    "false",
                 ])
                 .output();
         }

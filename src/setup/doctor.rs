@@ -1,26 +1,35 @@
 //! Doctor: environment checks, each a pure function over inputs; the CLI
 //! entry wires live probes to them and prints PASS/FAIL lines.
 
-use anyhow::Result;
 use super::{conflicting_remappers, fcitx_trigger_ok, parse_is_active, uinput_ok};
+use anyhow::Result;
 
 pub fn conflicting_remappers_ok(procs: &str) -> (bool, String) {
     let found = conflicting_remappers(procs);
     if found.is_empty() {
         (true, String::new())
     } else {
-        (false, format!("running: {found:?} — stop or uninstall them first"))
+        (
+            false,
+            format!("running: {found:?} — stop or uninstall them first"),
+        )
     }
 }
 
 pub fn fcitx_ok(cfg_text: &str) -> (bool, String) {
     if cfg_text.is_empty() {
-        return (true, "fcitx5 config absent — ibus/GNOME default works".into());
+        return (
+            true,
+            "fcitx5 config absent — ibus/GNOME default works".into(),
+        );
     }
     if fcitx_trigger_ok(cfg_text) {
         (true, "TriggerKeys[0]=Control+space".into())
     } else {
-        (false, "TriggerKeys[0] != Control+space — fix in fcitx5 settings".into())
+        (
+            false,
+            "TriggerKeys[0] != Control+space — fix in fcitx5 settings".into(),
+        )
     }
 }
 
@@ -28,7 +37,13 @@ pub fn unit_active(out: &str) -> (bool, String) {
     if parse_is_active(out) {
         (true, "running".into())
     } else {
-        (false, format!("state '{}' — systemctl --user enable --now mackeys", out.trim()))
+        (
+            false,
+            format!(
+                "state '{}' — systemctl --user enable --now mackeys",
+                out.trim()
+            ),
+        )
     }
 }
 
@@ -59,7 +74,15 @@ pub fn run() -> Result<String> {
 
     // 2. input group
     let in_input = super::in_group("input");
-    line(in_input, "input group", if in_input { "user in input".into() } else { "add with: usermod -aG input $USER".into() });
+    line(
+        in_input,
+        "input group",
+        if in_input {
+            "user in input".into()
+        } else {
+            "add with: usermod -aG input $USER".into()
+        },
+    );
 
     // 3. unit active
     let out = std::process::Command::new("systemctl")
@@ -84,8 +107,8 @@ pub fn run() -> Result<String> {
     line(ok, "no conflicting remappers", detail);
 
     // 5. fcitx5 trigger
-    let fx = std::fs::read_to_string(super::user_config_dir().join("fcitx5/config"))
-        .unwrap_or_default();
+    let fx =
+        std::fs::read_to_string(super::user_config_dir().join("fcitx5/config")).unwrap_or_default();
     let (ok, detail) = fcitx_ok(&fx);
     line(ok, "fcitx5 trigger", detail);
 
@@ -103,9 +126,22 @@ pub fn run() -> Result<String> {
     );
 
     // 7. adapter install state
-    if let Ok(adapter) = crate::adapters::best_for("auto") {
-        match adapter.id() {
-            "none" => line(true, "adapter", "none (no context reports; terminals need manual config override)".into()),
+    let adapter_name = super::configured_adapter();
+    match crate::adapters::best_for(&adapter_name) {
+        Ok(adapter) => match adapter.id() {
+            "none" => line(
+                true,
+                "adapter",
+                "none (no context reports; terminals need manual config override)".into(),
+            ),
+            "gnome" | "windows" => line(
+                false,
+                "adapter",
+                format!(
+                    "{} adapter is a no-report stub in this release",
+                    adapter.id()
+                ),
+            ),
             "kwin" => {
                 let loaded = kwin_script_loaded();
                 line(
@@ -119,7 +155,12 @@ pub fn run() -> Result<String> {
                 );
             }
             other => line(false, "adapter", format!("unsupported id {other}")),
-        }
+        },
+        Err(e) => line(
+            false,
+            "adapter",
+            format!("configured adapter '{}' unavailable: {e}", adapter_name),
+        ),
     }
 
     println!("{report}");

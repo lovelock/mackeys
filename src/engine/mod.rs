@@ -6,10 +6,12 @@ use crate::types::{Act, Combo, Ctx, Kb, Out, OutputSel, Rule, RuleSet};
 pub const L_CTRL: u16 = 29;
 pub const L_ALT: u16 = 56;
 pub const L_META: u16 = 125;
+pub const L_SHIFT: u16 = 42;
 pub const CAPSLOCK: u16 = 58;
 pub const R_CTRL: u16 = 97;
 pub const R_ALT: u16 = 100;
 pub const R_META: u16 = 126;
+pub const R_SHIFT: u16 = 54;
 
 /// Physically-held modifier mapping input physical code -> output code.
 #[derive(Debug, Clone)]
@@ -26,8 +28,8 @@ struct SeqState {
 
 #[derive(Debug)]
 struct HeldCombo {
-    key_in: u16,      // input key (post-modmap) — used to match the release
-    out_key: u16,     // output key actually pressed (rule's c.key)
+    key_in: u16,  // input key (post-modmap) — used to match the release
+    out_key: u16, // output key actually pressed (rule's c.key)
     #[allow(dead_code)]
     out: Combo,
     out_pressed: Vec<u16>,
@@ -50,6 +52,7 @@ pub struct DeviceState {
 }
 
 /// Context resolution: explicit user override > adapter report > Gui (spec §8).
+#[allow(dead_code)]
 pub fn active_ctx(user: Option<Ctx>, report: Option<Ctx>) -> Ctx {
     user.or(report).unwrap_or(Ctx::Gui)
 }
@@ -57,7 +60,7 @@ pub fn active_ctx(user: Option<Ctx>, report: Option<Ctx>) -> Ctx {
 pub fn is_modifier(code: u16) -> bool {
     matches!(
         code,
-        L_CTRL | L_ALT | L_META | CAPSLOCK | R_CTRL | R_ALT | R_META
+        L_CTRL | L_ALT | L_META | L_SHIFT | CAPSLOCK | R_CTRL | R_ALT | R_META | R_SHIFT
     )
 }
 
@@ -75,15 +78,6 @@ pub fn code_map(kb: Kb, swap_caps: bool) -> impl Fn(u16) -> u16 + 'static {
 }
 
 impl DeviceState {
-    fn held_outs(&self) -> Vec<u16> {
-        let rel = &self.auto_released;
-        self.held
-            .iter()
-            .map(|k| k.out_code)
-            .filter(|o| !rel.contains(o))
-            .collect()
-    }
-
     /// ALL output codes belonging to physically-held input modifiers —
     /// auto_released entries INCLUDED. Rule matching must use this pool:
     /// a sticky-released own mod (e.g. Cmd held while Alt takes over) is
@@ -105,10 +99,9 @@ impl DeviceState {
                 .iter()
                 .find(|k| k.out_code == *m)
                 .map(|k| k.out_code)
+                && !self.auto_released.contains(&ks)
             {
-                if !self.auto_released.contains(&ks) {
-                    self.auto_released.push(ks);
-                }
+                self.auto_released.push(ks);
             }
             self.bound.retain(|(_, o)| o != m);
         }
@@ -135,7 +128,12 @@ fn process_inner(
 ) -> Vec<Out> {
     let km = code_map(kb, swap_caps);
     let out_code = km(act.code);
-    tracing::debug!(physical = act.code, value = act.value, out = out_code, "KEY");
+    tracing::debug!(
+        physical = act.code,
+        value = act.value,
+        out = out_code,
+        "KEY"
+    );
 
     if is_modifier(out_code) || act.value == 0 {
         // modifier events + key releases never replay a sequence
@@ -212,30 +210,24 @@ fn process_inner(
             state.pending_ignored = None;
 
             let held_outs = state.held_input_outs(); // match pool: input-held, incl. auto_released (C1)
-            let matched = rules
-                .rules
-                .iter()
-                .enumerate()
-                .find(|(_i, r)| r.context == ctx && matches_app(&r.apps, app) && matches_combo(&r.input, &held_outs, out_code));
+            let matched = find_matching_rule(rules, ctx, app, &held_outs, out_code);
 
-            match matched.map(|(idx, r)| (&r.output, r.sticky, r.id.as_str())) {
-                Some((OutputSel::Ignore, _, r_id)) => {
+            match matched.map(|r| (&r.output, r.sticky, r.id.as_str(), r)) {
+                Some((OutputSel::Ignore, _, r_id, r)) => {
                     // swallow + release own output mods (they stay auto-released
                     // so the later physical release is silent)
                     state.pending_ignored = Some(out_code);
                     tracing::debug!(rule = r_id, "IGNORE");
-                    if let Some((_, r)) = matched {
-                        for m in &r.input.mods {
-                            if held_outs.contains(m) {
-                                outv.push(Out::Key(*m, 0));
-                                state.mark_auto_released(*m);
-                            }
+                    for m in &r.input.mods {
+                        if held_outs.contains(m) {
+                            outv.push(Out::Key(*m, 0));
+                            state.mark_auto_released(*m);
                         }
                     }
                     outv.push(Out::Sync);
                     outv
                 }
-                Some((OutputSel::Combo(c), is_sticky, r_id2)) => {
+                Some((OutputSel::Combo(c), is_sticky, r_id2, rule)) => {
                     tracing::debug!(rule = r_id2, sticky = is_sticky, "MATCH");
                     // release "own" output mods that are PRESSED but absent
                     // from the output combo (auto_released stay untouched —
@@ -263,7 +255,9 @@ fn process_inner(
                         // (or holds) this output mod, so its release carries it
                         let binder_in = held_outs_now
                             .iter()
-                            .find(|k| k.out_code == *m && !state.auto_released.contains(&k.out_code))
+                            .find(|k| {
+                                k.out_code == *m && !state.auto_released.contains(&k.out_code)
+                            })
                             .map(|k| k.in_code);
                         if let Some(kin) = binder_in {
                             if is_sticky && !state.bound.contains(&(kin, *m)) {
@@ -279,14 +273,17 @@ fn process_inner(
                         if is_sticky {
                             // fresh-pressed output mod binds to the input mod
                             // that started the combo (auto_sticky semantics)
-                            let first_in = matched
-                                .and_then(|(_, rule)| {
-                                    state.held.iter().find(|k| k.out_code == rule.input.mods[0]).map(|k| k.in_code)
-                                });
-                            if let Some(first_in) = first_in {
-                                if !state.bound.contains(&(first_in, *m)) {
-                                    state.bound.push((first_in, *m));
-                                }
+                            let first_in = rule.input.mods.first().and_then(|first| {
+                                state
+                                    .held
+                                    .iter()
+                                    .find(|k| k.out_code == *first)
+                                    .map(|k| k.in_code)
+                            });
+                            if let Some(first_in) = first_in
+                                && !state.bound.contains(&(first_in, *m))
+                            {
+                                state.bound.push((first_in, *m));
                             }
                         }
                     }
@@ -308,28 +305,24 @@ fn process_inner(
                     });
                     outv
                 }
-                Some((OutputSel::Seq(seqCombos), ..)) => {
+                Some((OutputSel::Seq(seq_combos), ..)) => {
                     // release held/pressed output mods to keep the sequence clean
-                    let held_outs_now: Vec<u16> = state
-                        .held
-                        .iter()
-                        .map(|k| k.out_code)
-                        .collect();
+                    let held_outs_now: Vec<u16> = state.held.iter().map(|k| k.out_code).collect();
                     for om in &held_outs_now {
                         if !state.auto_released.contains(om) {
                             outv.push(Out::Key(*om, 0));
                             state.mark_auto_released(*om);
                         }
                     }
-                    outv.extend(emit_seq(seqCombos));
+                    outv.extend(emit_seq(seq_combos));
                     outv.push(Out::Sync);
                     state.last_seq = Some(SeqState {
                         in_code: out_code,
-                        seq: seqCombos.clone(),
+                        seq: seq_combos.clone(),
                     });
                     outv
                 }
-                Some((OutputSel::Pass, ..)) | None => {
+                None => {
                     // resume auto-released mods, then emit the key
                     for m in std::mem::take(&mut state.auto_released) {
                         outv.push(Out::Key(m, 1));
@@ -347,11 +340,11 @@ fn process_inner(
                 return vec![];
             }
             state.pending_ignored = None;
-            if let Some(h) = &state.held_combo {
-                if h.key_in == out_code {
-                    let tail = state.stop_combo();
-                    return tail;
-                }
+            if let Some(h) = &state.held_combo
+                && h.key_in == out_code
+            {
+                let tail = state.stop_combo();
+                return tail;
             }
             vec![Out::Key(out_code, 0), Out::Sync]
         }
@@ -391,6 +384,49 @@ fn matches_combo(input: &Combo, held_outs: &[u16], key: u16) -> bool {
     input.key == Some(key) && input.mods.iter().all(|m| held_outs.contains(m))
 }
 
+fn rule_matches(rule: &Rule, ctx: Ctx, app: Option<&str>, held_outs: &[u16], key: u16) -> bool {
+    rule.context == ctx
+        && matches_app(&rule.apps, app)
+        && matches_combo(&rule.input, held_outs, key)
+}
+
+/// Resolve a key press to one rule.
+///
+/// User rules keep their documented first-match-wins priority. Built-ins are
+/// resolved most-specific-first (app-scoped, then more modifiers) so a generic
+/// rule such as Cmd+` cannot shadow VSCode's app-scoped rule, and Cmd+Tab
+/// cannot shadow Cmd+Shift+Tab.
+fn find_matching_rule<'a>(
+    rules: &'a RuleSet,
+    ctx: Ctx,
+    app: Option<&str>,
+    held_outs: &[u16],
+    key: u16,
+) -> Option<&'a Rule> {
+    for rule in rules.rules.iter().filter(|r| !r.builtin) {
+        if rule_matches(rule, ctx, app, held_outs, key) {
+            return Some(rule);
+        }
+    }
+
+    let mut best: Option<&Rule> = None;
+    let mut best_score = (0usize, 0usize);
+    for rule in rules.rules.iter().filter(|r| r.builtin) {
+        if !rule_matches(rule, ctx, app, held_outs, key) {
+            continue;
+        }
+        // App scoping is the strongest discriminator; within the same scope,
+        // the rule requiring more modifiers is the more specific one. Ties
+        // keep insertion order (stable first-match behaviour).
+        let score = (usize::from(rule.apps.is_some()), rule.input.mods.len());
+        if best.is_none() || score > best_score {
+            best = Some(rule);
+            best_score = score;
+        }
+    }
+    best
+}
+
 /// Release every pressed output key/canonical mod (termination path).
 pub fn shutdown(state: &mut DeviceState) -> Vec<Out> {
     let mut outv = state.stop_combo();
@@ -422,21 +458,6 @@ pub fn shutdown(state: &mut DeviceState) -> Vec<Out> {
     outv
 }
 
-/// Release "own" output mods after an Ignore (kept pub for later reuse).
-pub fn release_ignored(state: &mut DeviceState, mods: &[u16]) -> Vec<Out> {
-    let mut outv = Vec::new();
-    for m in mods {
-        if state.held.iter().any(|k| k.out_code == *m)
-            && !state.auto_released.contains(m)
-        {
-            outv.push(Out::Key(*m, 0));
-            state.mark_auto_released(*m);
-        }
-    }
-    outv.push(Out::Sync);
-    outv
-}
-
 /// Public entry: drops kernel-autorepeat events, tracks pressed output keys.
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
@@ -451,10 +472,10 @@ pub fn apply(
     if act.value == 2 {
         // kernel autorepeat — compositor drives repeat for held output keys
         // (spec §8); but Seq outputs can't "hold": replay the sequence instead
-        if let Some(seq_state) = &state.last_seq {
-            if seq_state.in_code == act.code {
-                return emit_seq(&seq_state.seq);
-            }
+        if let Some(seq_state) = &state.last_seq
+            && seq_state.in_code == act.code
+        {
+            return emit_seq(&seq_state.seq);
         }
         return vec![];
     }
@@ -480,10 +501,10 @@ pub fn apply(
 /// Release the active held combo's key (context-switch path). Sticky bound
 /// output mods are NOT touched here — their owning input will release them.
 pub fn release_held(state: &mut DeviceState) -> Vec<Out> {
-        let Some(h) = state.held_combo.take() else {
+    let Some(h) = state.held_combo.take() else {
         return vec![];
     };
-    let mut outv = vec![Out::Key(h.key_in, 0)];
+    let mut outv = vec![Out::Key(h.out_key, 0)];
     for m in h.out_pressed {
         if state.bound.iter().any(|(_, o)| o == &m) {
             continue; // bound mod released by its input owner

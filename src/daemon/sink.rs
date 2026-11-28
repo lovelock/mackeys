@@ -14,8 +14,7 @@
 
 use anyhow::{Context, Result};
 use evdev::{
-    uinput::VirtualDevice, uinput::VirtualDeviceBuilder, AttributeSet, EventType, InputEvent,
-    KeyCode, RelativeAxisCode,
+    AttributeSet, EventType, InputEvent, KeyCode, RelativeAxisCode, uinput::VirtualDevice,
 };
 
 pub const VIRT_NAME: &str = "mackeys virtual keyboard";
@@ -49,7 +48,7 @@ impl Sink {
             rel.insert(RelativeAxisCode(code));
         }
 
-        let virt = VirtualDeviceBuilder::new()?
+        let virt = VirtualDevice::builder()?
             .name(VIRT_NAME.as_bytes())
             .with_keys(&keys)?
             .with_relative_axes(&rel)?
@@ -95,7 +94,7 @@ impl Sink {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 self.dropped += 1;
-                if self.dropped == 1 || self.dropped == 100 || self.dropped % 1000 == 0 {
+                if self.dropped == 1 || self.dropped == 100 || self.dropped.is_multiple_of(1000) {
                     tracing::warn!(
                         dropped = self.dropped,
                         "uinput buffer full (compositor stalled?) — dropping key events"
@@ -108,13 +107,5 @@ impl Sink {
                 Ok(()) // never let output kill the engine loop
             }
         }
-    }
-
-    /// Teardown: release everything tracked by the engine (engine emits the
-    /// individual releases; this is just a final SYN flush).
-    pub fn flush(&mut self) -> Result<()> {
-        let ev = InputEvent::new(EventType::SYNCHRONIZATION.0, 0, 0);
-        let _ = self.virt.emit(&[ev]);
-        Ok(())
     }
 }

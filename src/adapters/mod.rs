@@ -13,6 +13,7 @@ pub trait FocusSource: Send + Sync {
     fn id(&self) -> &'static str;
     fn install(&self) -> anyhow::Result<()>;
     fn uninstall(&self) -> anyhow::Result<()>;
+    #[allow(dead_code)]
     fn current(&self) -> Option<WindowReport>;
     fn spawn_watch(
         self: std::sync::Arc<Self>,
@@ -20,28 +21,54 @@ pub trait FocusSource: Send + Sync {
     ) -> anyhow::Result<()>;
 }
 
-/// Terminal-class matching: case-insensitive over resourceClass first, then
-/// resourceName, then caption (spec §8: teachable via config list).
+/// Stable app identity for rule matching: resourceClass + resourceName,
+/// falling back to the caption. Lower-cased so `matches_app` can use it
+/// without re-lowering the window fields on every key press.
+pub fn app_identity(report: &WindowReport) -> Option<String> {
+    let mut parts: Vec<&str> = [&report.resource_class, &report.resource_name]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .collect();
+    if parts.is_empty() && !report.caption.is_empty() {
+        parts.push(&report.caption);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" ").to_lowercase())
+    }
+}
+
+/// Terminal-class matching: case-insensitive substring over resourceClass and
+/// resourceName, falling back to the caption when both are empty (spec §8:
+/// teachable via config list). A leading `^` is accepted for compatibility
+/// with older configs and means the same substring match.
 pub fn is_terminal(report: &WindowReport, classes: &[String]) -> bool {
+    let class = report.resource_class.to_lowercase();
+    let name = report.resource_name.to_lowercase();
+    let caption = report.caption.to_lowercase();
+    let fields: Vec<&str> = [&class, &name]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .collect();
     for pat in classes {
         let p = pat.trim();
+        if p.is_empty() {
+            continue;
+        }
         let (neg, p) = match p.strip_prefix('!') {
             Some(rest) => (true, rest),
             None => (false, p),
         };
-        let rx = match p.strip_prefix('^') {
-            Some(prefix) => prefix.to_lowercase(),
-            None => p.to_lowercase(),
-        };
-        let hay = if !report.resource_class.is_empty() {
-            report.resource_class.to_lowercase()
-        } else if !report.resource_name.is_empty() {
-            report.resource_name.to_lowercase()
+        let needle = p.strip_prefix('^').unwrap_or(p).to_lowercase();
+        let hit = if fields.is_empty() {
+            !caption.is_empty() && caption.contains(&needle)
         } else {
-            report.caption.to_lowercase()
+            fields.iter().any(|hay| hay.contains(&needle))
         };
-        let m = hay.contains(&rx);
-        if m {
+        if hit {
             return !neg;
         }
     }
@@ -52,11 +79,13 @@ pub mod kwin;
 pub mod none;
 
 /// kwinrc [Plugins] persistence key = metadata Id literal + "Enabled".
+#[allow(dead_code)]
 pub fn kwinrc_enabled_key(script_id: &str) -> String {
     format!("{script_id}Enabled")
 }
 
 /// Generic retry-with-delay (testable pure plumbing for adapter installs).
+#[allow(dead_code)]
 pub fn poll_until(mut tries: u32, delay: std::time::Duration, mut f: impl FnMut() -> bool) -> bool {
     loop {
         if f() {
@@ -73,7 +102,9 @@ pub fn poll_until(mut tries: u32, delay: std::time::Duration, mut f: impl FnMut(
 }
 
 pub fn best_for(config_adapter: &str) -> anyhow::Result<Box<dyn FocusSource>> {
-    let env_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_lowercase();
+    let env_desktop = std::env::var("XDG_CURRENT_DESKTOP")
+        .unwrap_or_default()
+        .to_lowercase();
     let chosen = match config_adapter {
         "auto" => {
             if env_desktop.contains("kde") || std::env::var("KWIN_RUNNING").is_ok() {
@@ -86,9 +117,19 @@ pub fn best_for(config_adapter: &str) -> anyhow::Result<Box<dyn FocusSource>> {
     };
     match chosen {
         "kwin" => Ok(Box::new(kwin::KwinAdapter::new())),
-        "none" => Ok(Box::new(none::NoneAdapter)),
-        "gnome" => Err(anyhow::anyhow!("gnome adapter not implemented yet (spec §9 backlog)")),
-        "windows" => Err(anyhow::anyhow!("windows adapter not implemented yet (spec §9 backlog)")),
+        "none" => Ok(Box::new(none::NoneAdapter::default())),
+        "gnome" | "windows" => {
+            let id: &'static str = if chosen == "gnome" {
+                "gnome"
+            } else {
+                "windows"
+            };
+            tracing::warn!(
+                adapter = id,
+                "focus adapter not implemented yet — running as a no-report stub"
+            );
+            Ok(Box::new(none::NoneAdapter::new(id)))
+        }
         other => Err(anyhow::anyhow!("adapter '{}' invalid", other)),
     }
 }

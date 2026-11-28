@@ -45,8 +45,14 @@ fn setup_idempotent() {
         .expect("run setup #2");
     assert!(out2.status.success(), "setup #2 rc");
     let stdout2 = String::from_utf8_lossy(&out2.stdout);
-    assert!(stdout2.contains("already: config exists"), "cfg already: {stdout2}");
-    assert!(stdout2.contains("already: unit file exists"), "unit already");
+    assert!(
+        stdout2.contains("already: config exists"),
+        "cfg already: {stdout2}"
+    );
+    assert!(
+        stdout2.contains("already: unit file exists"),
+        "unit already"
+    );
     assert_eq!(cfg_1, std::fs::read(&cfg).unwrap(), "config byte-identical");
     assert_eq!(unit_1, std::fs::read(&unit).unwrap(), "unit byte-identical");
 

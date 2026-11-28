@@ -15,7 +15,9 @@ fn unit_file_text_pins_required_directives() {
 
 #[test]
 fn doctor_helpers() {
-    assert!(fcitx_trigger_ok("[Hotkey/TriggerKeys]\n0=Control+space\n1=Hangul\n"));
+    assert!(fcitx_trigger_ok(
+        "[Hotkey/TriggerKeys]\n0=Control+space\n1=Hangul\n"
+    ));
     assert!(!fcitx_trigger_ok("[Hotkey/TriggerKeys]\n0=Caps_Lock\n"));
     assert!(!fcitx_trigger_ok("[Behavior]\n"));
     assert!(!fcitx_trigger_ok(""));
@@ -58,19 +60,16 @@ fn heartbeat_wallclock_deadline() {
     let now = Instant::now();
     let period = Duration::from_secs(100);
     let mut next = now + period;
-    let mut iterations = 0;
     let mut fired = 0;
     // 200 simulated loop ticks, irregular spacing, one very slow 120s span
     let spacing = [Duration::from_millis(200), Duration::from_secs(120)];
     let mut t = now;
     for i in 0..10 {
-        t = t + spacing[i % 2];
+        t += spacing[i % 2];
         if t >= next {
             next = t + period;
             fired += 1;
         }
-        iterations += 1;
     }
     assert!(fired >= 1, "slow loop must not starve the heartbeat");
 }
-

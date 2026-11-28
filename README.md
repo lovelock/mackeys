@@ -22,7 +22,7 @@ git clone https://github.com/lovelock/mackeys && cd mackeys
 cargo build --release
 
 # 2. 一键安装（写配置模板 + systemd 用户单元 + KWin 焦点桥接脚本；
-#    --takeover 会顺带 disable 掉 Toshy 等同类 remapper，避免抢抓 evdev）
+#    --takeover 会 disable 掉 Toshy 用户单元；其他 remapper 由 doctor 提示）
 ./target/release/mackeys setup --takeover
 
 # 3. 启用并自检
@@ -83,19 +83,25 @@ kbtype_default = "windows"         # windows | apple
 adapter = "auto"                   # auto | kwin | gnome | none | windows
 # swap_caps_lctrl = true
 # disable_builtins = ["cmd_tab"]   # 按内置 id 关闭（id 清单见 src/map/builtins.rs）
-# exclude_devices = ["Gaming Keyboard"]   # 按名匹配排除（正则/子串/前缀均可）
+# exclude_devices = ["Gaming Keyboard"]   # 按名大小写不敏感子串排除
 
 [targets]
-# terminal_classes = ["^konsole", "ghostty", "alacritty", "kitty", "wezterm", "foot"]
+# terminal_classes = ["konsole", "ghostty", "alacritty", "kitty", "wezterm", "foot",
+#                     "org.wezfurlong.wezterm", "rio"]
+# 窗口 class/name 的大小写不敏感子串匹配（都为空时回退 caption）；以 ! 开头表示排除
 
 [launcher]
 # cmd_space = "alt+space"          # 或 "meta+space"；"none" = 吞键
 
-[[rules]]                          # 你的个人规则（first-match-wins，排最前）
+[[rules]]                          # 你的个人规则（用户规则 first-match-wins，排最前）
 input = "cmd+w"
 output = "ignore"                  # 或 "ctrl+..." / "alt+f4"
 context = "gui"                    # gui | term | any
+# apps = ["code", "vscodium"]      # 可选：窗口 class/name 子串过滤
 ```
+
+用户规则永远优先于内置规则；同类内置规则按“app 限定 > 修饰键更多”选择最具体的一条，
+因此 VSCode 的 Cmd+反引号不会被通用的 Cmd+反引号规则遮蔽。
 
 ## 日常命令
 
@@ -104,7 +110,7 @@ context = "gui"                    # gui | term | any
 | `mackeys status` / `start` / `stop` | systemd 单元控制 |
 | `mackeys doctor` | 逐项环境自检（PASS/FAIL + 修复建议）|
 | `mackeys devices` | 当前设备清单 + 是否被接管 |
-| `mackeys dump` | 打印编译后的规则表（first-match 顺序） |
+| `mackeys dump` | 打印编译后的规则表（用户规则优先，内置按具体度解析） |
 | `mackeys setup` | 幂等重跑（升级 / 改配置后用来重装工件） |
 | `mackeys uninstall` | 反向卸载（顺序：停单元→卸 kwin 脚本→删 unit） |
 
@@ -116,6 +122,7 @@ VSCode 这类窗口有两个"焦点层"，键位层面无法感知你人在编�
   - 终端内 **Ctrl+C = 有选区则复制，否则发 SIGINT**（即 macOS 语义）
   - Ctrl+V 粘贴、Ctrl+R 反查历史、Ctrl+L 清屏、Ctrl+Shift+Backspace 删行、Ctrl+Alt+Backspace 删词
 - 写入 `settings.json` 的 `terminal.integrated.commandsToSkipShell`（保 Cmd+B 的侧栏开关在终端内不被 shell 吃掉）
+  - 若该键已存在，`setup` 不覆盖、不重复写入；请自行把 `workbench.action.toggleSidebarVisibility` 合入原数组
 - mackeys 端内置 **vsc 规则族**（按窗口类自动生效）：Cmd+`→Ctrl+`（切换内嵌终端）、Cmd+.→Ctrl+.、Cmd+Shift+`→新终端
 
 **撤销**：`mackeys vscode --revert` 一键移除两个 json 里的标记块（仅删标记区，不碰用户自己的条目）；或手动删除 keybindings.json / settings.json 里 `// mackeys: vscode-integration` 包裹的区块。`setup --no-vscode` 可跳过注入。

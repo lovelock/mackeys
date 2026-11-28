@@ -64,8 +64,8 @@ pub fn resolve_token(token: &str, _kb: Kb) -> Option<u16> {
         t if t.len() == 1 && t.as_bytes()[0].is_ascii_alphabetic() => {
             // a..z → evdev letter codes (QWERTY physical order)
             const LETTERS: [u16; 26] = [
-                30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20,
-                22, 47, 17, 45, 21, 44,
+                30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50, 49, 24, 25, 16, 19, 31, 20, 22,
+                47, 17, 45, 21, 44,
             ]; // a b c d e f g h i j k l m n o p q r s t u v w x y z
             LETTERS[t.as_bytes()[0] as usize - b'a' as usize]
         }

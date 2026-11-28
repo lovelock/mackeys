@@ -6,8 +6,9 @@
 //!     → Ctrl+` etc. for vscode-class windows;
 //!   * VSCode-side keybindings.json entries (this file's constants) do the
 //!     terminalFocus-conditional translations inside the app.
-//! Everything injected is wrapped in `// mackeys: vscode-integration` marker
-//! lines so `mackeys vscode --revert` (or manual delete) removes cleanly.
+//!
+//! Everything injected is wrapped in a `// mackeys: vscode-integration` marker
+//! block so `mackeys vscode --revert` (or manual delete) removes cleanly.
 
 use anyhow::Result;
 
@@ -63,18 +64,16 @@ pub fn inject_after_open(content: &str, block: &str) -> String {
         let tail_trim = tail.trim();
         let pre = "";
         // trailing comma only when the wrapper still has entries after us
-        let post = if tail_trim.starts_with(']')
-            || tail_trim.starts_with('}')
-            || tail_trim.is_empty()
-        {
-            "\n"
-        } else {
-            ",\n"
-        };
+        let post =
+            if tail_trim.starts_with(']') || tail_trim.starts_with('}') || tail_trim.is_empty() {
+                "\n"
+            } else {
+                ",\n"
+            };
         let _ = (open, pre);
         format!("{head}\n{block}{post}{tail}")
     } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        format!("{block}")
+        block.to_string()
     } else if trimmed.is_empty() {
         format!("[\n{block}\n]\n")
     } else {
@@ -107,7 +106,13 @@ pub fn remove_block(content: &str, begin: &str, end: &str) -> String {
     let mut squeezed: Vec<String> = Vec::new();
     for line in out.lines() {
         let t = line.trim();
-        if !(t == "," || (t.is_empty() && squeezed.last().map(|l: &String| l.trim().is_empty()).unwrap_or(false))) {
+        if !(t == ","
+            || (t.is_empty()
+                && squeezed
+                    .last()
+                    .map(|l: &String| l.trim().is_empty())
+                    .unwrap_or(false)))
+        {
             squeezed.push(line.to_string());
         }
     }
@@ -122,11 +127,19 @@ pub fn apply(xdg_config: &std::path::Path, dry: bool) -> Result<Vec<String>> {
         let kbd = user_dir.join("keybindings.json");
         let settings = user_dir.join("settings.json");
         if dry {
-            println!("would inject vscode integration: {label} → {}", kbd.display());
+            println!(
+                "would inject vscode integration: {label} → {}",
+                kbd.display()
+            );
             continue;
         }
-        merge_marked(&kbd, KEYBINDINGS_BLOCK, "[")?;
-        merge_marked(&settings, SETTINGS_BLOCK, "{")?;
+        merge_marked(&kbd, KEYBINDINGS_BLOCK, "[", None)?;
+        merge_marked(
+            &settings,
+            SETTINGS_BLOCK,
+            "{",
+            Some("terminal.integrated.commandsToSkipShell"),
+        )?;
         done.push(label);
     }
     Ok(done)
@@ -153,10 +166,24 @@ pub fn revert(xdg_config: &std::path::Path) -> Result<()> {
 /// merge semantics: if MARK_BEGIN exists anywhere → already injected (no-op);
 /// else inject `block` after the first opening bracket/brace; empty file →
 /// create the proper wrapper implicitly via inject_after_open.
-fn merge_marked(path: &std::path::Path, block: &str, _open_kind: &str) -> Result<()> {
+fn merge_marked(
+    path: &std::path::Path,
+    block: &str,
+    _open_kind: &str,
+    skip_if_key: Option<&str>,
+) -> Result<()> {
     let txt = std::fs::read_to_string(path).unwrap_or_default();
     if txt.contains(MARK_BEGIN) {
         println!("already: {}", path.display());
+        return Ok(());
+    }
+    if let Some(key) = skip_if_key
+        && txt.contains(&format!("\"{key}\""))
+    {
+        println!(
+            "skip: {} already defines {key}; left untouched",
+            path.display()
+        );
         return Ok(());
     }
     let new = if txt.trim().is_empty() {
@@ -180,7 +207,9 @@ pub fn cli(extra_args: &[String]) -> Result<()> {
     let xdg = crate::setup::user_config_dir_pub();
     if extra_args.iter().any(|a| a == "--revert") {
         revert(&xdg)?;
-        println!("vscode integration reverted (config.toml 中 vsc 规则可用 disable_builtins 独立关闭)");
+        println!(
+            "vscode integration reverted (config.toml 中 vsc 规则可用 disable_builtins 独立关闭)"
+        );
         return Ok(());
     }
     let done = apply(&xdg, false)?;
@@ -188,7 +217,9 @@ pub fn cli(extra_args: &[String]) -> Result<()> {
         println!("未检测到 VSCode 家族（Code / Code - OSS / VSCodium）的 User 目录——无事可做");
     } else {
         println!("vscode integration active for: {done:?}");
-        println!("撤销：`mackeys vscode --revert`，或直接删除 keybindings.json/settings.json 里的标记块");
+        println!(
+            "撤销：`mackeys vscode --revert`，或直接删除 keybindings.json/settings.json 里的标记块"
+        );
     }
     Ok(())
 }
@@ -235,7 +266,13 @@ mod tests {
         let cleaned = remove_block(&content, MARK_BEGIN, MARK_END);
         assert!(got_is_valid_loose_array(&cleaned), "cleaned: {cleaned}");
         // settings shape
-        let st = "{\n    \"editor.fontSize\": 13,\n".to_string() + &remove_block(&inject_after_open("{\n", SETTINGS_BLOCK), MARK_BEGIN, MARK_END) + "\n}";
+        let st = "{\n    \"editor.fontSize\": 13,\n".to_string()
+            + &remove_block(
+                &inject_after_open("{\n", SETTINGS_BLOCK),
+                MARK_BEGIN,
+                MARK_END,
+            )
+            + "\n}";
         let _ = st;
         // simple content cleanup:
         let x = inject_after_open("{", SETTINGS_BLOCK);
@@ -261,6 +298,23 @@ mod tests {
         assert_eq!(first.matches(MARK_BEGIN).count(), 1);
         revert(&dir).unwrap();
         assert!(!std::fs::read_to_string(&kbd).unwrap().contains(MARK_BEGIN));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn existing_settings_key_is_never_duplicated() {
+        let dir = std::env::temp_dir().join(format!("mackeys-vsc-existing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Code/User")).unwrap();
+        let settings = dir.join("Code/User/settings.json");
+        let original = "{\n    \"terminal.integrated.commandsToSkipShell\": [\"custom\"]\n}\n";
+        std::fs::write(&settings, original).unwrap();
+
+        apply(&dir, false).unwrap();
+
+        let after = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(after, original, "existing setting must be left untouched");
+        assert!(!after.contains(MARK_BEGIN), "no duplicate settings block");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

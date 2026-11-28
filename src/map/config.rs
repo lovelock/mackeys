@@ -49,8 +49,14 @@ impl Default for Targets {
     fn default() -> Self {
         Self {
             terminal_classes: [
-                "^konsole", "ghostty", "alacritty", "kitty", "wezterm",
-                "org.wezfurlong.wezterm", "foot", "rio",
+                "konsole",
+                "ghostty",
+                "alacritty",
+                "kitty",
+                "wezterm",
+                "org.wezfurlong.wezterm",
+                "foot",
+                "rio",
             ]
             .iter()
             .map(|s| s.to_string())
@@ -107,7 +113,6 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
-        use crate::map::tokens::resolve_token;
         match self.general.kbtype_default.as_str() {
             "windows" | "apple" => {}
             other => anyhow::bail!(
@@ -116,7 +121,10 @@ impl Config {
             ),
         }
         if !["auto", "kwin", "gnome", "none", "windows"].contains(&self.general.adapter.as_str()) {
-            anyhow::bail!("general.adapter '{}' invalid (auto|kwin|gnome|none|windows)", self.general.adapter);
+            anyhow::bail!(
+                "general.adapter '{}' invalid (auto|kwin|gnome|none|windows)",
+                self.general.adapter
+            );
         }
         // check launcher spec parses
         launcher_spec(&self.launcher.cmd_space)?;
@@ -124,7 +132,11 @@ impl Config {
             parse_combo_str(&r.input)?;
             parse_output(&r.output)?;
             if !["gui", "term", "any"].contains(&r.context.as_str()) {
-                anyhow::bail!("rules[{}].context '{}' invalid (gui|term|any)", r.input, r.context);
+                anyhow::bail!(
+                    "rules[{}].context '{}' invalid (gui|term|any)",
+                    r.input,
+                    r.context
+                );
             }
         }
         for id in &self.general.disable_builtins {
@@ -149,7 +161,10 @@ pub fn launcher_spec(cmd_space: &str) -> anyhow::Result<LauncherSpec> {
 
 pub fn default_launcher() -> Combo {
     // KRunner on this owner's machine resolves to Alt+Space (doctor verifies)
-    Combo { mods: vec![56], key: Some(57) }
+    Combo {
+        mods: vec![56],
+        key: Some(57),
+    }
 }
 
 /// "cmd+c" / "ctrl+shift+z" → Combo (alias tokens)
@@ -158,21 +173,38 @@ pub fn parse_combo_str(s: &str) -> anyhow::Result<Combo> {
     let kb = Kb::Windows;
     let mut mods = Vec::new();
     let mut key = None;
-    for (i, tok) in s.split('+').map(str::trim).enumerate() {
-        let code = resolve_token(tok, kb)
+    let tokens: Vec<&str> = s.split('+').map(str::trim).collect();
+    for (i, tok) in tokens.iter().enumerate() {
+        let normalized = tok.to_ascii_lowercase();
+        let code = resolve_token(&normalized, kb)
             .with_context(|| format!("unknown token '{tok}' in combo '{s}'"))?;
-        if i == s.split('+').count() - 1 && !["shift", "alt", "meta", "opt", "cmd", "ctrl", "caps", "lalt", "ralt", "lmeta", "lctrl"].contains(&tok) {
+        let is_last = i + 1 == tokens.len();
+        if is_last && !is_modifier_token(&normalized) {
             key = Some(code);
         } else {
-            // chained modifiers after the key? keep as mods too
-            if key.is_none() {
-                mods.push(code);
-            } else {
-                mods.push(code);
-            }
+            mods.push(code);
         }
     }
     Ok(Combo { mods, key })
+}
+
+fn is_modifier_token(token: &str) -> bool {
+    matches!(
+        token,
+        "shift"
+            | "alt"
+            | "meta"
+            | "opt"
+            | "cmd"
+            | "ctrl"
+            | "caps"
+            | "lalt"
+            | "ralt"
+            | "lmeta"
+            | "lctrl"
+            | "rcmd"
+            | "lopt"
+    )
 }
 
 /// "ignore" | "none" → Ignore; else a combo → OutputSel::Combo
@@ -184,7 +216,7 @@ pub fn parse_output(s: &str) -> anyhow::Result<OutputSel> {
 }
 
 pub fn load_config(path: &Path) -> anyhow::Result<Config> {
-    let txt = std::fs::read_to_string(path)
-        .with_context(|| format!("read config {}", path.display()))?;
+    let txt =
+        std::fs::read_to_string(path).with_context(|| format!("read config {}", path.display()))?;
     Config::parse_toml(&txt)
 }

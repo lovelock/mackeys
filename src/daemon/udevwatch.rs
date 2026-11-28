@@ -4,15 +4,15 @@
 //! branch silently failed to re-grab replugged keyboards).
 //! Pure std + libc; every relevant event becomes `LoopMsg::Rescan`.
 
-use anyhow::Result;
 use crate::daemon::input::LoopMsg;
+use anyhow::Result;
 
 fn open_netlink_kobject_uevent() -> Result<std::os::unix::io::RawFd> {
     unsafe {
         let fd = libc::socket(
             libc::AF_NETLINK,
             libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-            libc::NETLINK_KOBJECT_UEVENT as i32,
+            libc::NETLINK_KOBJECT_UEVENT,
         );
         if fd < 0 {
             anyhow::bail!("netlink socket: {}", std::io::Error::last_os_error());
@@ -29,6 +29,19 @@ fn open_netlink_kobject_uevent() -> Result<std::os::unix::io::RawFd> {
         if ret != 0 {
             anyhow::bail!("netlink bind: {}", std::io::Error::last_os_error());
         }
+        // Wake up regularly so the thread observes the daemon stop flag even
+        // when no input devices are added or removed.
+        let timeout = libc::timeval {
+            tv_sec: 1,
+            tv_usec: 0,
+        };
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            &timeout as *const libc::timeval as *const libc::c_void,
+            std::mem::size_of::<libc::timeval>() as u32,
+        );
         Ok(fd)
     }
 }
@@ -49,9 +62,8 @@ pub fn spawn_watcher(
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
-                let n = unsafe {
-                    libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0)
-                };
+                let n =
+                    unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
                 if n <= 0 {
                     // netlink socket broken — exit thread; the fallback
                     // periodic rescan in the main loop keeps working
