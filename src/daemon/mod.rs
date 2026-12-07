@@ -337,6 +337,28 @@ pub fn run_daemon(
                 let outv = apply(state, act, kb, swap, ctx_now, rules, cur_app.as_deref());
                 emit(&mut sink, outv);
             }
+            LoopMsg::KeyState(tag, held) => {
+                let Some(state) = states.get_mut(&tag) else {
+                    continue;
+                };
+                let outv = crate::engine::reconcile(state, &held);
+                let released: Vec<u16> = outv
+                    .iter()
+                    .filter_map(|out| match out {
+                        Out::Key(code, 0) => Some(*code),
+                        _ => None,
+                    })
+                    .collect();
+                if !released.is_empty() {
+                    tracing::warn!(
+                        tag,
+                        physical_held = ?held,
+                        released = ?released,
+                        "input state diverged — released stale outputs"
+                    );
+                }
+                emit(&mut sink, outv);
+            }
             LoopMsg::Eof(tag) => {
                 if let Some(mut st) = states.remove(&tag) {
                     emit(&mut sink, shutdown(&mut st));

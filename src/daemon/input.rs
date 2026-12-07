@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 pub enum LoopMsg {
     Act(usize, Act),
+    /// kernel key-state snapshot for this device; used to repair lost releases
+    KeyState(usize, Vec<u16>),
     /// device disappeared — main loop drops its state
     Eof(usize),
     Focus(Option<crate::adapters::WindowReport>), // full report; bool computed at consumer
@@ -34,6 +36,7 @@ const QUIET_PERIOD: Duration = Duration::from_millis(150);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const GRAB_TRIES: u32 = 9;
 const GRAB_DELAY_BASE: Duration = Duration::from_millis(200);
+const KEY_STATE_SYNC_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Spawn one blocking reader thread for a managed device.
 pub fn spawn_reader(
@@ -53,30 +56,39 @@ pub fn spawn_reader(
     std::thread::Builder::new()
         .name(format!("mackeys-reader-{}", info.name))
         .spawn(move || {
+            let mut last_state_sync = Instant::now();
             'outer: loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                match dev.fetch_events() {
-                    Ok(events) => {
-                        for ev in events {
-                            if ev.event_type() != EventType::KEY {
-                                continue; // evdev crate resyncs SYN internally
-                            }
-                            let act = Act { code: ev.code(), value: ev.value() };
-                            if tx.send(LoopMsg::Act(tag, act)).is_err() {
-                                tracing::warn!(tag, "main loop gone — reader exiting");
-                                break 'outer;
+                {
+                    match dev.fetch_events() {
+                        Ok(events) => {
+                            for ev in events {
+                                if ev.event_type() != EventType::KEY {
+                                    continue; // evdev crate resyncs SYN internally
+                                }
+                                let act = Act { code: ev.code(), value: ev.value() };
+                                if tx.send(LoopMsg::Act(tag, act)).is_err() {
+                                    tracing::warn!(tag, "main loop gone — reader exiting");
+                                    break 'outer;
+                                }
                             }
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(POLL_INTERVAL);
+                        }
+                        Err(e) => {
+                            tracing::warn!(tag, error = %e, "reader stream error — device lost (hotplug/suspend)");
+                            break;
+                        }
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(POLL_INTERVAL);
+                }
+                if last_state_sync.elapsed() >= KEY_STATE_SYNC_INTERVAL {
+                    if !send_key_state(&dev, tag, &tx) {
+                        break 'outer;
                     }
-                    Err(e) => {
-                        tracing::warn!(tag, error = %e, "reader stream error — device lost (hotplug/suspend)");
-                        break;
-                    }
+                    last_state_sync = Instant::now();
                 }
             }
             match dev.ungrab() {
@@ -104,6 +116,14 @@ fn held_keys(dev: &Device) -> Vec<u16> {
         Ok(state) => state.iter().map(|k| k.0).collect(),
         Err(_) => vec![],
     }
+}
+
+fn send_key_state(dev: &Device, tag: usize, tx: &Sender<LoopMsg>) -> bool {
+    let Ok(state) = dev.get_key_state() else {
+        return true; // transient ioctl failure — keep reading events
+    };
+    let held = state.iter().map(|key| key.0).collect();
+    tx.send(LoopMsg::KeyState(tag, held)).is_ok()
 }
 
 /// Drain anything already buffered on our fd (Python: `_drain_buffered_events`).
