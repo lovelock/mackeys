@@ -514,6 +514,11 @@ fn release_held_keeps_bound_sticky_releases_combo_key() {
         !out.iter().any(|e| matches!(e, Out::Key(56, 0))),
         "bound sticky mod untouched by release_held"
     );
+    assert!(
+        st.down_keys.contains(&56),
+        "bound sticky mod must stay tracked as down: {:?}",
+        st.down_keys
+    );
     // later cmd release still releases the bound output
     let out2 = apply(
         &mut st,
@@ -940,4 +945,120 @@ fn user_rules_keep_priority_over_more_specific_builtins() {
         !got.iter().any(|e| matches!(e, Out::Key(15, 1))),
         "user Ignore rule must win over the built-in: {got:?}"
     );
+}
+
+// ---- regression: context switch during a non-sticky combo must not latch mods ----
+#[test]
+fn context_switch_does_not_leak_ownerless_output_mods() {
+    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
+    let term = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
+    let gui = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
+    let mut st = DeviceState::default();
+    apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Terminal, &term, None);
+    let press = apply(&mut st, act(46, 1), Kb::Windows, true, Ctx::Terminal, &term, None);
+    assert!(press.contains(&Out::Key(29, 1)) && press.contains(&Out::Key(42, 1)));
+    let sw = super::release_held(&mut st);
+    assert!(sw.contains(&Out::Key(29, 0)) && sw.contains(&Out::Key(42, 0)));
+    let _ = apply(&mut st, act(56, 0), Kb::Windows, true, Ctx::Terminal, &term, None);
+    let after = apply(&mut st, act(46, 1), Kb::Windows, true, Ctx::Gui, &gui, None);
+    assert!(!after.contains(&Out::Key(29, 1)), "Ctrl re-pressed: {after:?}");
+    assert!(!after.contains(&Out::Key(42, 1)), "Shift re-pressed: {after:?}");
+    assert!(
+        after.contains(&Out::Key(46, 1)),
+        "passthrough key must still pass through: {after:?}"
+    );
+}
+
+#[test]
+fn release_held_clears_down_key_bookkeeping() {
+    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
+    let term = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
+    let mut st = DeviceState::default();
+    apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Terminal, &term, None);
+    apply(&mut st, act(46, 1), Kb::Windows, true, Ctx::Terminal, &term, None);
+    let sw = super::release_held(&mut st);
+    assert!(sw.contains(&Out::Key(46, 0)));
+    assert!(
+        !st.down_keys.contains(&46),
+        "released combo key must leave down_keys: {:?}",
+        st.down_keys
+    );
+    let _ = apply(&mut st, act(56, 0), Kb::Windows, true, Ctx::Terminal, &term, None);
+    assert!(!st.has_latched_state(), "stale state after full release: {st:?}");
+}
+
+#[test]
+fn real_modifier_release_is_not_suppressed_after_context_switch() {
+    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
+    let term = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
+    let gui = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
+    let mut st = DeviceState::default();
+    apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Terminal, &term, None);
+    apply(&mut st, act(46, 1), Kb::Windows, true, Ctx::Terminal, &term, None);
+    let _ = super::release_held(&mut st);
+    let _ = apply(&mut st, act(56, 0), Kb::Windows, true, Ctx::Terminal, &term, None);
+    let down = apply(&mut st, act(58, 1), Kb::Windows, true, Ctx::Gui, &gui, None);
+    let up = apply(&mut st, act(58, 0), Kb::Windows, true, Ctx::Gui, &gui, None);
+    assert!(down.contains(&Out::Key(29, 1)));
+    assert!(up.contains(&Out::Key(29, 0)), "release suppressed: {up:?}");
+}
+
+// ---- reviewer finding: ownerful auto_released mods must still resume (C1) ----
+#[test]
+fn context_switch_preserves_ownerful_auto_released_resume() {
+    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
+    let term = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
+    let gui = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
+    let mut st = DeviceState::default();
+    apply(&mut st, act(42, 1), Kb::Windows, true, Ctx::Terminal, &term, None); // Shift
+    apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Terminal, &term, None); // Cmd -> 97
+    apply(&mut st, act(46, 1), Kb::Windows, true, Ctx::Terminal, &term, None); // C
+    let _ = super::release_held(&mut st);
+    let _ = apply(&mut st, act(46, 0), Kb::Windows, true, Ctx::Terminal, &term, None);
+    // unmatched key in the GUI while Cmd is still held: only Cmd (ownerful) resumes
+    let after = apply(&mut st, act(30, 1), Kb::Windows, true, Ctx::Gui, &gui, None);
+    assert!(after.contains(&Out::Key(97, 1)), "Cmd must resume: {after:?}");
+    assert!(!after.contains(&Out::Key(29, 1)), "released Ctrl must stay up: {after:?}");
+    assert!(
+        !after.contains(&Out::Key(42, 1)),
+        "held Shift is already down, not re-pressed: {after:?}"
+    );
+    assert!(after.contains(&Out::Key(30, 1)), "passthrough key lost: {after:?}");
+}
+
+#[test]
+fn context_switch_then_second_key_does_not_resurrect_released_mods() {
+    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
+    let term = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
+    let gui = crate::map::compile(Kb::Windows, Ctx::Gui, &cfg);
+    let mut st = DeviceState::default();
+    apply(&mut st, act(56, 1), Kb::Windows, true, Ctx::Terminal, &term, None);
+    apply(&mut st, act(46, 1), Kb::Windows, true, Ctx::Terminal, &term, None); // Cmd+C
+    let _ = super::release_held(&mut st);
+    let _ = apply(&mut st, act(46, 0), Kb::Windows, true, Ctx::Terminal, &term, None);
+    // next key in the GUI: Cmd is re-asserted, released Ctrl/Shift are not
+    let after = apply(&mut st, act(47, 1), Kb::Windows, true, Ctx::Gui, &gui, None); // V
+    assert!(after.contains(&Out::Key(97, 1)), "Cmd must resume: {after:?}");
+    assert!(after.contains(&Out::Key(47, 1)), "passthrough key lost: {after:?}");
+    assert!(!after.contains(&Out::Key(29, 1)), "Ctrl resurrected: {after:?}");
+    assert!(!after.contains(&Out::Key(42, 1)), "Shift resurrected: {after:?}");
+}
+
+// ---- reviewer finding: the owner filter itself must be pinned ----
+#[test]
+fn passthrough_drops_ownerless_auto_released_entries() {
+    let mut st = DeviceState::default();
+    st.auto_released.push(29);
+    st.auto_released.push(42);
+    let out = apply(
+        &mut st,
+        act(30, 1),
+        Kb::Windows,
+        true,
+        Ctx::Gui,
+        &RuleSet::default(),
+        None,
+    );
+    assert_eq!(out, vec![Out::Key(30, 1), Out::Sync]);
+    assert!(st.auto_released.is_empty(), "ownerless entries must be dropped");
 }
