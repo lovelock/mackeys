@@ -1,7 +1,7 @@
 //! Engine scenario tests (Task 2 of the core plan + later additions).
 //! Pure: no evdev, no uinput — events in, commands out.
 
-use super::{DeviceState, apply, reconcile, shutdown};
+use super::{DeviceState, apply, shutdown};
 use crate::types::{Act, Combo, Ctx, Kb, Out, OutputSel, Rule, RuleSet};
 
 fn act(code: u16, value: i32) -> Act {
@@ -939,125 +939,5 @@ fn user_rules_keep_priority_over_more_specific_builtins() {
     assert!(
         !got.iter().any(|e| matches!(e, Out::Key(15, 1))),
         "user Ignore rule must win over the built-in: {got:?}"
-    );
-}
-
-#[test]
-fn reconcile_empty_hardware_state_releases_stale_combo() {
-    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
-    let rules = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
-    let mut state = DeviceState::default();
-    apply(
-        &mut state,
-        act(56, 1),
-        Kb::Windows,
-        true,
-        Ctx::Terminal,
-        &rules,
-        None,
-    );
-    apply(
-        &mut state,
-        act(46, 1),
-        Kb::Windows,
-        true,
-        Ctx::Terminal,
-        &rules,
-        None,
-    );
-
-    let out = reconcile(&mut state, &[]);
-    assert!(out.contains(&Out::Key(46, 0)), "stale C released: {out:?}");
-    assert!(
-        out.contains(&Out::Key(29, 0)),
-        "stale Ctrl released: {out:?}"
-    );
-    assert!(
-        out.contains(&Out::Key(42, 0)),
-        "stale Shift released: {out:?}"
-    );
-    assert!(reconcile(&mut state, &[]).is_empty(), "state is now idle");
-}
-
-#[test]
-fn reconcile_partial_state_stops_stale_combo_only() {
-    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
-    let rules = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
-    let mut state = DeviceState::default();
-    apply(
-        &mut state,
-        act(56, 1),
-        Kb::Windows,
-        true,
-        Ctx::Terminal,
-        &rules,
-        None,
-    );
-    apply(
-        &mut state,
-        act(46, 1),
-        Kb::Windows,
-        true,
-        Ctx::Terminal,
-        &rules,
-        None,
-    );
-
-    let out = reconcile(&mut state, &[56]);
-    assert!(out.contains(&Out::Key(46, 0)), "stale C released: {out:?}");
-    assert!(
-        out.contains(&Out::Key(29, 0)) && out.contains(&Out::Key(42, 0)),
-        "stale terminal modifiers released: {out:?}"
-    );
-    assert!(
-        !out.contains(&Out::Key(97, 0)),
-        "physically-held Cmd remains tracked: {out:?}"
-    );
-}
-
-#[test]
-fn reconcile_keeps_state_while_physical_keys_are_held() {
-    let cfg = crate::map::config::Config::parse_toml("").expect("default config");
-    let rules = crate::map::compile(Kb::Windows, Ctx::Terminal, &cfg);
-    let mut state = DeviceState::default();
-    apply(
-        &mut state,
-        act(56, 1),
-        Kb::Windows,
-        true,
-        Ctx::Terminal,
-        &rules,
-        None,
-    );
-    apply(
-        &mut state,
-        act(46, 1),
-        Kb::Windows,
-        true,
-        Ctx::Terminal,
-        &rules,
-        None,
-    );
-
-    assert!(reconcile(&mut state, &[56, 46]).is_empty());
-}
-
-#[test]
-fn reconcile_releases_held_modifier_missing_from_hardware() {
-    let mut state = DeviceState::default();
-    apply(
-        &mut state,
-        act(56, 1),
-        Kb::Windows,
-        true,
-        Ctx::Gui,
-        &RuleSet::default(),
-        None,
-    );
-
-    let out = reconcile(&mut state, &[42]);
-    assert!(
-        out.contains(&Out::Key(97, 0)),
-        "stale synthesized Ctrl released while Shift is still held: {out:?}"
     );
 }

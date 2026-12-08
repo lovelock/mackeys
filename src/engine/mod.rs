@@ -78,16 +78,6 @@ pub fn code_map(kb: Kb, swap_caps: bool) -> impl Fn(u16) -> u16 + 'static {
 }
 
 impl DeviceState {
-    fn has_tracked_state(&self) -> bool {
-        !self.held.is_empty()
-            || !self.auto_released.is_empty()
-            || !self.bound.is_empty()
-            || self.held_combo.is_some()
-            || self.pending_ignored.is_some()
-            || self.last_seq.is_some()
-            || !self.down_keys.is_empty()
-    }
-
     /// ALL output codes belonging to physically-held input modifiers —
     /// auto_released entries INCLUDED. Rule matching must use this pool:
     /// a sticky-released own mod (e.g. Cmd held while Alt takes over) is
@@ -523,81 +513,6 @@ pub fn release_held(state: &mut DeviceState) -> Vec<Out> {
         state.mark_auto_released(m);
     }
     outv.push(Out::Sync);
-    outv
-}
-
-/// Repair engine state from the kernel's actual key state for one device.
-///
-/// A missed key-release event can otherwise leave synthesized modifiers (for
-/// example the Ctrl+Shift from a terminal Cmd+C rule) down forever. Reader
-/// threads send periodic snapshots; when the kernel says no keys are held, all
-/// tracked output is stale and can be released immediately. With some physical
-/// keys still held, only state for keys that are no longer down is repaired.
-pub fn reconcile(state: &mut DeviceState, physical_held: &[u16]) -> Vec<Out> {
-    if physical_held.is_empty() {
-        if !state.has_tracked_state() {
-            return Vec::new();
-        }
-        let outv = shutdown(state);
-        state.pending_ignored = None;
-        state.last_seq = None;
-        return outv;
-    }
-
-    let mut outv = Vec::new();
-
-    if state
-        .held_combo
-        .as_ref()
-        .is_some_and(|held| !physical_held.contains(&held.key_in))
-    {
-        outv.extend(state.stop_combo());
-    }
-
-    for (input, output) in state.bound.clone() {
-        if physical_held.contains(&input) {
-            continue;
-        }
-        state.bound.retain(|pair| *pair != (input, output));
-        let still_needed = state
-            .held_combo
-            .as_ref()
-            .is_some_and(|held| held.out_pressed.contains(&output));
-        if !still_needed {
-            outv.push(Out::Key(output, 0));
-        }
-    }
-
-    for key in state.held.clone() {
-        if physical_held.contains(&key.in_code) {
-            continue;
-        }
-        state
-            .held
-            .retain(|held| !(held.in_code == key.in_code && held.out_code == key.out_code));
-        let already_up = state.auto_released.contains(&key.out_code);
-        if already_up {
-            state.auto_released.retain(|code| *code != key.out_code);
-        }
-        let still_needed = state
-            .held_combo
-            .as_ref()
-            .is_some_and(|held| held.out_pressed.contains(&key.out_code));
-        if !already_up && !still_needed {
-            outv.push(Out::Key(key.out_code, 0));
-        }
-    }
-
-    if !outv.is_empty() {
-        for out in &outv {
-            if let Out::Key(code, 0) = out {
-                state.down_keys.retain(|down| down != code);
-            }
-        }
-        if !matches!(outv.last(), Some(Out::Sync)) {
-            outv.push(Out::Sync);
-        }
-    }
     outv
 }
 
