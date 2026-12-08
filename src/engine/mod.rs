@@ -348,8 +348,16 @@ fn process_inner(
                     outv
                 }
                 None => {
-                    // resume auto-released mods, then emit the key
-                    for m in std::mem::take(&mut state.auto_released) {
+                    // resume auto-released mods, then emit the key. Only resume
+                    // outputs that still have a physically-held owner: an
+                    // ownerless entry means the output is already up, and
+                    // re-pressing it would latch a modifier nothing can release.
+                    let released = std::mem::take(&mut state.auto_released);
+                    let resume: Vec<u16> = released
+                        .into_iter()
+                        .filter(|m| state.held.iter().any(|k| k.out_code == *m))
+                        .collect();
+                    for m in resume {
                         outv.push(Out::Key(m, 1));
                     }
                     outv.push(Out::Key(out_code, 1));
@@ -535,7 +543,22 @@ pub fn release_held(state: &mut DeviceState) -> Vec<Out> {
             continue; // bound mod released by its input owner
         }
         outv.push(Out::Key(m, 0));
-        state.mark_auto_released(m);
+        // Only mark auto_released when a physically-held input owns this output
+        // (same rule stop_combo already follows). A mod the rule pressed itself
+        // (e.g. terminal Cmd+C -> Ctrl+Shift) has no physical owner: nothing
+        // would ever clear the entry, and the next passthrough press would
+        // re-press a key that is already up — a latched modifier.
+        if state.held.iter().any(|k| k.out_code == m) {
+            state.mark_auto_released(m);
+        }
+    }
+    // This path emits without going through `apply`, so keep down_keys in sync.
+    for out in &outv {
+        if let Out::Key(code, 0) = out
+            && let Some(pos) = state.down_keys.iter().position(|d| d == code)
+        {
+            state.down_keys.remove(pos);
+        }
     }
     outv.push(Out::Sync);
     outv
