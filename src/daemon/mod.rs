@@ -43,15 +43,6 @@ impl AtomicCtx {
 
 const SCAN_FALLBACK_SECS: u64 = 60; // belt & suspenders when netlink is deaf
 const HEARTBEAT_SECS: u64 = 30; // wall-clock based on purpose (diagnostic window)
-/// A kernel key-state snapshot can be taken after a press but before its
-/// release event is read. Reconciling then would release the key mid-stroke.
-/// Only trust snapshots once this device has been quiet long enough for the
-/// event stream to catch up.
-const RECONCILE_QUIET_PERIOD: Duration = Duration::from_millis(1500);
-
-fn reconcile_ready(last_act: Option<Instant>, now: Instant) -> bool {
-    last_act.is_none_or(|at| now.saturating_duration_since(at) >= RECONCILE_QUIET_PERIOD)
-}
 
 /// Administrative entry for the `run` subcommand.
 pub fn run(args: &[String]) -> anyhow::Result<()> {
@@ -221,7 +212,6 @@ pub fn run_daemon(
 
     let mut sink = Sink::new()?;
     let mut states: BTreeMap<usize, DeviceState> = BTreeMap::new();
-    let mut last_act_at: BTreeMap<usize, Instant> = BTreeMap::new();
     let mut next_heartbeat = Instant::now() + Duration::from_secs(HEARTBEAT_SECS);
     let mut next_scan_fallback = Instant::now() + Duration::from_secs(SCAN_FALLBACK_SECS);
     let mut acts_since_tick = 0u64;
@@ -346,12 +336,8 @@ pub fn run_daemon(
                 };
                 let outv = apply(state, act, kb, swap, ctx_now, rules, cur_app.as_deref());
                 emit(&mut sink, outv);
-                last_act_at.insert(tag, Instant::now());
             }
             LoopMsg::KeyState(tag, held) => {
-                if !reconcile_ready(last_act_at.get(&tag).copied(), Instant::now()) {
-                    continue;
-                }
                 let Some(state) = states.get_mut(&tag) else {
                     continue;
                 };
@@ -378,7 +364,6 @@ pub fn run_daemon(
                     emit(&mut sink, shutdown(&mut st));
                 }
                 states.remove(&tag);
-                last_act_at.remove(&tag);
                 enumerator.release_tag(tag);
                 // A new device may already have appeared at the same event
                 // node while the old reader was still shutting down.
@@ -414,21 +399,4 @@ fn emit(sink: &mut Sink, outv: Vec<Out>) {
 #[allow(dead_code)]
 enum _Keep {
     _ActMarker(usize, Act),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reconcile_waits_for_device_to_be_quiet() {
-        let now = Instant::now();
-        assert!(!reconcile_ready(Some(now), now));
-        assert!(!reconcile_ready(
-            Some(now - RECONCILE_QUIET_PERIOD + Duration::from_millis(1)),
-            now
-        ));
-        assert!(reconcile_ready(Some(now - RECONCILE_QUIET_PERIOD), now));
-        assert!(reconcile_ready(None, now));
-    }
 }
