@@ -78,6 +78,31 @@ pub fn code_map(kb: Kb, swap_caps: bool) -> impl Fn(u16) -> u16 + 'static {
 }
 
 impl DeviceState {
+    /// Whether any output-side state is still latched. Sequence/ignore
+    /// bookkeeping alone does not mean keys are physically stuck down.
+    pub fn has_latched_state(&self) -> bool {
+        !self.held.is_empty()
+            || !self.auto_released.is_empty()
+            || !self.bound.is_empty()
+            || self.held_combo.is_some()
+            || !self.down_keys.is_empty()
+    }
+
+    /// Physical modifier input keys the engine still believes are held.
+    /// Used by the daemon's diagnostic snapshots; never used for correction.
+    pub fn tracked_modifier_inputs(&self) -> Vec<u16> {
+        let mut inputs: Vec<u16> = self
+            .held
+            .iter()
+            .map(|key| key.in_code)
+            .chain(self.bound.iter().map(|(input, _)| *input))
+            .filter(|code| is_modifier(*code))
+            .collect();
+        inputs.sort_unstable();
+        inputs.dedup();
+        inputs
+    }
+
     /// ALL output codes belonging to physically-held input modifiers —
     /// auto_released entries INCLUDED. Rule matching must use this pool:
     /// a sticky-released own mod (e.g. Cmd held while Alt takes over) is

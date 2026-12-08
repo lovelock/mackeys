@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 
 pub enum LoopMsg {
     Act(usize, Act),
+    /// Diagnostic-only kernel key-state snapshot. The daemon logs differences
+    /// between this and its engine state, but NEVER mutates key state from it.
+    PhysicalKeys(usize, Vec<u16>),
     /// device disappeared — main loop drops its state
     Eof(usize),
     Focus(Option<crate::adapters::WindowReport>), // full report; bool computed at consumer
@@ -34,6 +37,7 @@ const QUIET_PERIOD: Duration = Duration::from_millis(150);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const GRAB_TRIES: u32 = 9;
 const GRAB_DELAY_BASE: Duration = Duration::from_millis(200);
+const DIAGNOSTIC_KEY_STATE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Spawn one blocking reader thread for a managed device.
 pub fn spawn_reader(
@@ -53,6 +57,7 @@ pub fn spawn_reader(
     std::thread::Builder::new()
         .name(format!("mackeys-reader-{}", info.name))
         .spawn(move || {
+            let mut last_diagnostic_snapshot = Instant::now();
             'outer: loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -77,6 +82,19 @@ pub fn spawn_reader(
                         tracing::warn!(tag, error = %e, "reader stream error — device lost (hotplug/suspend)");
                         break;
                     }
+                }
+                if last_diagnostic_snapshot.elapsed() >= DIAGNOSTIC_KEY_STATE_INTERVAL {
+                    match dev.get_key_state() {
+                        Ok(state) => {
+                            let held: Vec<u16> = state.iter().map(|key| key.0).collect();
+                            if tx.send(LoopMsg::PhysicalKeys(tag, held)).is_err() {
+                                tracing::warn!(tag, "main loop gone — reader exiting");
+                                break 'outer;
+                            }
+                        }
+                        Err(e) => tracing::debug!(tag, error = %e, "kernel key-state snapshot failed"),
+                    }
+                    last_diagnostic_snapshot = Instant::now();
                 }
             }
             match dev.ungrab() {

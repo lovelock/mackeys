@@ -138,6 +138,19 @@ VSCode 这类窗口有两个"焦点层"，键位层面无法感知你人在编�
 | no conflicting remappers FAIL | toshy/keyd/xremap 还在运行 | `systemctl --user stop --now <unit>` 后重试 |
 | 键位行为和 README 不符而 doctor 全绿 | 用户规则/内置规则冲突 | `mackeys dump` 对照 first-match 顺序 |
 
+### 卡键诊断
+
+怀疑按键卡住时，先不要拔键盘或重启服务，直接抓最近的诊断日志：
+
+```bash
+journalctl --user -u mackeys -n 300 --no-pager \
+  | grep -E 'keyboard state divergence|latched key state|released outputs'
+```
+
+诊断日志每 1 秒对比内核真实按键状态与引擎内部状态，但**只记录、不释放任何按键**。
+告警里包含 `physical_held`、`stale_mods`、`untracked_mods`、完整 `DeviceState`，以及最近 32 个按键事件的
+`键码:值@距今毫秒` 历史；通过拔插或重启恢复时，`device shutdown` / `teardown` 日志也会带上这份快照。
+
 ## 卸载
 
 ```bash

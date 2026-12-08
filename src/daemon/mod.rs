@@ -12,7 +12,7 @@ pub mod udevwatch;
 use enumerator::Enumerator;
 use input::LoopMsg;
 use sink::Sink;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -43,6 +43,105 @@ impl AtomicCtx {
 
 const SCAN_FALLBACK_SECS: u64 = 60; // belt & suspenders when netlink is deaf
 const HEARTBEAT_SECS: u64 = 30; // wall-clock based on purpose (diagnostic window)
+const DIAGNOSTIC_IDLE: Duration = Duration::from_secs(1);
+const DIAGNOSTIC_REPEAT: Duration = Duration::from_secs(30);
+const RECENT_ACT_LIMIT: usize = 32;
+
+#[derive(Clone, Copy)]
+struct RecentAct {
+    at: Instant,
+    act: Act,
+}
+
+#[derive(Default)]
+struct DeviceDiagnostics {
+    last_act: Option<Instant>,
+    recent: VecDeque<RecentAct>,
+    diverged_since: Option<Instant>,
+    last_warn: Option<Instant>,
+}
+
+impl DeviceDiagnostics {
+    fn note_act(&mut self, act: Act) {
+        let now = Instant::now();
+        self.last_act = Some(now);
+        if self.recent.len() >= RECENT_ACT_LIMIT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(RecentAct { at: now, act });
+    }
+
+    fn recently_active(&self, now: Instant) -> bool {
+        self.last_act
+            .is_some_and(|at| now.saturating_duration_since(at) < DIAGNOSTIC_IDLE)
+    }
+
+    fn recent_summary(&self) -> Vec<String> {
+        let now = Instant::now();
+        self.recent
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{}:{}@{}ms",
+                    entry.act.code,
+                    entry.act.value,
+                    now.saturating_duration_since(entry.at).as_millis()
+                )
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct StateDivergence {
+    stale_mods: Vec<u16>,
+    untracked_mods: Vec<u16>,
+    latched_while_empty: bool,
+}
+
+fn detect_divergence(state: &DeviceState, physical_held: &[u16]) -> Option<StateDivergence> {
+    let tracked_mods = state.tracked_modifier_inputs();
+    let mut physical_mods: Vec<u16> = physical_held
+        .iter()
+        .copied()
+        .filter(|code| crate::engine::is_modifier(*code))
+        .collect();
+    physical_mods.sort_unstable();
+    physical_mods.dedup();
+
+    let mut stale_mods: Vec<u16> = tracked_mods
+        .iter()
+        .copied()
+        .filter(|code| !physical_held.contains(code))
+        .collect();
+    let mut untracked_mods: Vec<u16> = physical_mods
+        .iter()
+        .copied()
+        .filter(|code| !tracked_mods.contains(code))
+        .collect();
+    stale_mods.sort_unstable();
+    untracked_mods.sort_unstable();
+
+    let latched_while_empty = physical_held.is_empty() && state.has_latched_state();
+    if stale_mods.is_empty() && untracked_mods.is_empty() && !latched_while_empty {
+        None
+    } else {
+        Some(StateDivergence {
+            stale_mods,
+            untracked_mods,
+            latched_while_empty,
+        })
+    }
+}
+
+fn released_codes(outv: &[Out]) -> Vec<u16> {
+    outv.iter()
+        .filter_map(|out| match out {
+            Out::Key(code, 0) => Some(*code),
+            _ => None,
+        })
+        .collect()
+}
 
 /// Administrative entry for the `run` subcommand.
 pub fn run(args: &[String]) -> anyhow::Result<()> {
@@ -212,6 +311,7 @@ pub fn run_daemon(
 
     let mut sink = Sink::new()?;
     let mut states: BTreeMap<usize, DeviceState> = BTreeMap::new();
+    let mut diagnostics: BTreeMap<usize, DeviceDiagnostics> = BTreeMap::new();
     let mut next_heartbeat = Instant::now() + Duration::from_secs(HEARTBEAT_SECS);
     let mut next_scan_fallback = Instant::now() + Duration::from_secs(SCAN_FALLBACK_SECS);
     let mut acts_since_tick = 0u64;
@@ -246,6 +346,11 @@ pub fn run_daemon(
                     next_heartbeat = now + Duration::from_secs(HEARTBEAT_SECS);
                     tracing::info!(
                         keys = acts_since_tick,
+                        devices = states.len(),
+                        latched = states
+                            .values()
+                            .filter(|state| state.has_latched_state())
+                            .count(),
                         threads = std::fs::read_dir("/proc/self/task")
                             .map(|d| d.count())
                             .unwrap_or_default(),
@@ -294,6 +399,13 @@ pub fn run_daemon(
                 if ctx.get() != newctx {
                     for (tag, st) in states.iter_mut() {
                         let outv = crate::engine::release_held(st);
+                        if !outv.is_empty() {
+                            tracing::info!(
+                                tag,
+                                released = ?released_codes(&outv),
+                                "context switch released held key state"
+                            );
+                        }
                         tracing::debug!(tag, cmds = outv.len(), "context switch teardown");
                         emit(&mut sink, outv);
                     }
@@ -315,6 +427,7 @@ pub fn run_daemon(
             }
             LoopMsg::Act(tag, act) => {
                 acts_since_tick += 1;
+                diagnostics.entry(tag).or_default().note_act(act);
                 let ctx_now = ctx.get();
                 let rules = match ctx_now {
                     Ctx::Terminal => &rules_term,
@@ -337,11 +450,83 @@ pub fn run_daemon(
                 let outv = apply(state, act, kb, swap, ctx_now, rules, cur_app.as_deref());
                 emit(&mut sink, outv);
             }
+            LoopMsg::PhysicalKeys(tag, held) => {
+                let Some(state) = states.get(&tag) else {
+                    continue;
+                };
+                let now = Instant::now();
+                let diag = diagnostics.entry(tag).or_default();
+                if diag.recently_active(now) {
+                    tracing::debug!(
+                        tag,
+                        physical_held = ?held,
+                        state = ?state,
+                        "keyboard state snapshot (input active)"
+                    );
+                    continue;
+                }
+
+                if let Some(divergence) = detect_divergence(state, &held) {
+                    let first = diag.diverged_since.is_none();
+                    let repeat_due = diag
+                        .last_warn
+                        .is_none_or(|at| now.saturating_duration_since(at) >= DIAGNOSTIC_REPEAT);
+                    if first || repeat_due {
+                        if first {
+                            diag.diverged_since = Some(now);
+                        }
+                        diag.last_warn = Some(now);
+                        tracing::warn!(
+                            tag,
+                            physical_held = ?held,
+                            state = ?state,
+                            stale_mods = ?divergence.stale_mods,
+                            untracked_mods = ?divergence.untracked_mods,
+                            latched_while_empty = divergence.latched_while_empty,
+                            recent = ?diag.recent_summary(),
+                            "keyboard state divergence observed (diagnostic only; no keys modified)"
+                        );
+                    }
+                } else if let Some(since) = diag.diverged_since.take() {
+                    diag.last_warn = None;
+                    tracing::info!(
+                        tag,
+                        physical_held = ?held,
+                        diverged_ms = now.saturating_duration_since(since).as_millis(),
+                        "keyboard state divergence cleared"
+                    );
+                } else {
+                    tracing::debug!(
+                        tag,
+                        physical_held = ?held,
+                        state = ?state,
+                        "keyboard state snapshot"
+                    );
+                }
+            }
             LoopMsg::Eof(tag) => {
                 if let Some(mut st) = states.remove(&tag) {
-                    emit(&mut sink, shutdown(&mut st));
+                    if st.has_latched_state() {
+                        let recent = diagnostics
+                            .get(&tag)
+                            .map(DeviceDiagnostics::recent_summary)
+                            .unwrap_or_default();
+                        tracing::warn!(
+                            tag,
+                            state = ?st,
+                            recent = ?recent,
+                            "device shutdown with latched key state"
+                        );
+                    }
+                    let outv = shutdown(&mut st);
+                    let released = released_codes(&outv);
+                    if !released.is_empty() {
+                        tracing::info!(tag, released = ?released, "device shutdown released outputs");
+                    }
+                    emit(&mut sink, outv);
                 }
                 states.remove(&tag);
+                diagnostics.remove(&tag);
                 enumerator.release_tag(tag);
                 // A new device may already have appeared at the same event
                 // node while the old reader was still shutting down.
@@ -359,8 +544,18 @@ pub fn run_daemon(
     // teardown: shutdown every device state, flush, then exit (readers ungrab)
     stop.store(true, Ordering::Relaxed);
     for (tag, st) in states.iter_mut() {
+        if st.has_latched_state() {
+            let recent = diagnostics
+                .get(tag)
+                .map(DeviceDiagnostics::recent_summary)
+                .unwrap_or_default();
+            tracing::warn!(tag, state = ?st, recent = ?recent, "teardown with latched key state");
+        }
         let outv = shutdown(st);
-        tracing::debug!(tag, cmds = outv.len(), "teardown");
+        let released = released_codes(&outv);
+        if !released.is_empty() {
+            tracing::info!(tag, released = ?released, "teardown released outputs");
+        }
         emit(&mut sink, outv);
     }
     Ok(())
@@ -377,4 +572,75 @@ fn emit(sink: &mut Sink, outv: Vec<Out>) {
 #[allow(dead_code)]
 enum _Keep {
     _ActMarker(usize, Act),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press_modifier(state: &mut DeviceState, code: u16) {
+        apply(
+            state,
+            Act { code, value: 1 },
+            Kb::Windows,
+            false,
+            Ctx::Gui,
+            &RuleSet::default(),
+            None,
+        );
+    }
+
+    #[test]
+    fn detects_stale_tracked_modifier() {
+        let mut state = DeviceState::default();
+        press_modifier(&mut state, 125);
+
+        let divergence = detect_divergence(&state, &[]).expect("stale modifier must be detected");
+        assert_eq!(divergence.stale_mods, vec![125]);
+        assert!(divergence.latched_while_empty);
+    }
+
+    #[test]
+    fn does_not_flag_consistent_modifier_state() {
+        let mut state = DeviceState::default();
+        press_modifier(&mut state, 125);
+        assert_eq!(detect_divergence(&state, &[125]), None);
+    }
+
+    #[test]
+    fn detects_physical_modifier_missing_from_engine_state() {
+        let state = DeviceState::default();
+        let divergence = detect_divergence(&state, &[125]).expect("missing press must be detected");
+        assert_eq!(divergence.untracked_mods, vec![125]);
+    }
+
+    #[test]
+    fn detects_latched_output_with_empty_physical_state() {
+        let mut state = DeviceState::default();
+        apply(
+            &mut state,
+            Act { code: 46, value: 1 },
+            Kb::Windows,
+            false,
+            Ctx::Gui,
+            &RuleSet::default(),
+            None,
+        );
+
+        let divergence = detect_divergence(&state, &[]).expect("latched key must be detected");
+        assert!(divergence.latched_while_empty);
+    }
+
+    #[test]
+    fn recent_act_history_is_bounded() {
+        let mut diag = DeviceDiagnostics::default();
+        for code in 0..(RECENT_ACT_LIMIT as u16 + 10) {
+            diag.note_act(Act { code, value: 1 });
+        }
+        assert_eq!(diag.recent.len(), RECENT_ACT_LIMIT);
+        assert_eq!(
+            diag.recent.back().unwrap().act.code,
+            RECENT_ACT_LIMIT as u16 + 9
+        );
+    }
 }
