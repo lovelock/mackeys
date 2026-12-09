@@ -46,11 +46,51 @@ const HEARTBEAT_SECS: u64 = 30; // wall-clock based on purpose (diagnostic windo
 const DIAGNOSTIC_IDLE: Duration = Duration::from_secs(1);
 const DIAGNOSTIC_REPEAT: Duration = Duration::from_secs(30);
 const RECENT_ACT_LIMIT: usize = 32;
+/// Last-resort repair: the device must have delivered no act for this long…
+const RECONCILE_QUIET: Duration = Duration::from_millis(2_500);
+/// …and EVIOCGKEY must have returned the same (empty) key set this many
+/// consecutive 1 s samples before ANY engine-side key is released.
+const RECONCILE_CONFIRMATIONS: u32 = 3;
 
 #[derive(Clone, Copy)]
 struct RecentAct {
     at: Instant,
     act: Act,
+}
+
+/// Safety gate for the idle reconcile. Deliberately conservative: it only
+/// fires after `RECONCILE_CONFIRMATIONS` consecutive samples that are both
+/// quiet (no acts) and byte-identical in the kernel key state. The v0.4.4/5
+/// regression released keys while their events were still in flight; this
+/// gate makes that impossible, because an in-flight event either arrives as
+/// an act (resetting the gate) or is already reflected in `held` (not empty).
+#[derive(Default)]
+struct ReconcileGate {
+    confirmations: u32,
+    last: Option<Vec<u16>>,
+}
+
+impl ReconcileGate {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Observe one snapshot; returns true once (and only once) when the
+    /// threshold is reached, so callers cannot re-fire on the same window.
+    fn observe(&mut self, held: &[u16], quiet: bool) -> bool {
+        if held.is_empty() && quiet && self.last.as_deref() == Some(held) {
+            self.confirmations += 1;
+        } else {
+            self.confirmations = 0;
+        }
+        self.last = Some(held.to_vec());
+        if self.confirmations >= RECONCILE_CONFIRMATIONS {
+            self.confirmations = 0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[derive(Default)]
@@ -59,6 +99,7 @@ struct DeviceDiagnostics {
     recent: VecDeque<RecentAct>,
     diverged_since: Option<Instant>,
     last_warn: Option<Instant>,
+    reconcile: ReconcileGate,
 }
 
 impl DeviceDiagnostics {
@@ -451,18 +492,48 @@ pub fn run_daemon(
                 emit(&mut sink, outv);
             }
             LoopMsg::PhysicalKeys(tag, held) => {
-                let Some(state) = states.get(&tag) else {
+                let Some(state) = states.get_mut(&tag) else {
                     continue;
                 };
                 let now = Instant::now();
                 let diag = diagnostics.entry(tag).or_default();
                 if diag.recently_active(now) {
+                    diag.reconcile.reset();
                     tracing::debug!(
                         tag,
                         physical_held = ?held,
                         state = ?state,
                         "keyboard state snapshot (input active)"
                     );
+                    continue;
+                }
+
+                // Last-resort repair, ONLY when the device is provably silent:
+                // no act for RECONCILE_QUIET and an empty, identical kernel key
+                // set across RECONCILE_CONFIRMATIONS consecutive samples. A key
+                // event still in flight would arrive as an act and reset this
+                // gate; a physically held key would show up in `held`.
+                let quiet = diag
+                    .last_act
+                    .is_none_or(|at| now.saturating_duration_since(at) >= RECONCILE_QUIET);
+                if diag.reconcile.observe(&held, quiet) && state.has_latched_state() {
+                    let before = format!("{state:?}");
+                    let idle_ms = diag
+                        .last_act
+                        .map(|at| now.saturating_duration_since(at).as_millis())
+                        .unwrap_or(0);
+                    let outv = crate::engine::reconcile_idle(state);
+                    tracing::warn!(
+                        tag,
+                        state_before = %before,
+                        released = ?released_codes(&outv),
+                        idle_ms,
+                        confirmations = RECONCILE_CONFIRMATIONS,
+                        "reconciled latched key state: device idle, kernel key state empty and stable"
+                    );
+                    emit(&mut sink, outv);
+                    diag.diverged_since = None;
+                    diag.last_warn = None;
                     continue;
                 }
 
@@ -629,6 +700,95 @@ mod tests {
 
         let divergence = detect_divergence(&state, &[]).expect("latched key must be detected");
         assert!(divergence.latched_while_empty);
+    }
+
+    #[test]
+    fn reconcile_gate_needs_quiet_and_identical_empty_snapshots() {
+        let mut gate = ReconcileGate::default();
+        assert!(
+            !gate.observe(&[], true),
+            "first empty sample only primes the gate"
+        );
+        assert!(!gate.observe(&[], true));
+        assert!(!gate.observe(&[], true));
+        assert!(
+            gate.observe(&[], true),
+            "fourth consecutive empty+quiet sample fires"
+        );
+    }
+
+    #[test]
+    fn reconcile_gate_never_fires_while_a_key_is_physically_held() {
+        let mut gate = ReconcileGate::default();
+        for _ in 0..10 {
+            assert!(
+                !gate.observe(&[58], true),
+                "held keys must block the repair"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_gate_never_fires_while_input_is_flowing() {
+        let mut gate = ReconcileGate::default();
+        for _ in 0..10 {
+            assert!(
+                !gate.observe(&[], false),
+                "acts reset the quiet requirement"
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_gate_resets_when_the_kernel_snapshot_changes() {
+        let mut gate = ReconcileGate::default();
+        assert!(!gate.observe(&[], true)); // 0
+        assert!(!gate.observe(&[], true)); // 1
+        assert!(!gate.observe(&[], true)); // 2
+        assert!(!gate.observe(&[58], true)); // key down → reset
+        assert!(!gate.observe(&[], true)); // back to empty → 0
+        assert!(!gate.observe(&[], true)); // 1
+        assert!(!gate.observe(&[], true)); // 2
+        assert!(gate.observe(&[], true)); // 3 → fire
+    }
+
+    #[test]
+    fn idle_reconcile_releases_a_latched_modifier() {
+        let mut state = DeviceState::default();
+        apply(
+            &mut state,
+            Act { code: 58, value: 1 },
+            Kb::Windows,
+            true, // swap_caps: physical Caps is the Ctrl key
+            Ctx::Gui,
+            &RuleSet::default(),
+            None,
+        );
+        assert!(state.has_latched_state());
+        let outv = crate::engine::reconcile_idle(&mut state);
+        assert!(
+            outv.contains(&Out::Key(29, 0)),
+            "Caps→Ctrl release must be emitted, got {outv:?}"
+        );
+        assert!(!state.has_latched_state());
+    }
+
+    #[test]
+    fn idle_reconcile_releases_a_stuck_ordinary_key() {
+        let mut state = DeviceState::default();
+        apply(
+            &mut state,
+            Act { code: 57, value: 1 }, // Space
+            Kb::Windows,
+            false,
+            Ctx::Gui,
+            &RuleSet::default(),
+            None,
+        );
+        assert!(state.has_latched_state());
+        let outv = crate::engine::reconcile_idle(&mut state);
+        assert!(outv.contains(&Out::Key(57, 0)), "got {outv:?}");
+        assert!(!state.has_latched_state());
     }
 
     #[test]

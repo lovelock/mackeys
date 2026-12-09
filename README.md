@@ -147,9 +147,18 @@ journalctl --user -u mackeys -n 300 --no-pager \
   | grep -E 'keyboard state divergence|latched key state|released outputs'
 ```
 
-诊断日志每 1 秒对比内核真实按键状态与引擎内部状态，但**只记录、不释放任何按键**。
-告警里包含 `physical_held`、`stale_mods`、`untracked_mods`、完整 `DeviceState`，以及最近 32 个按键事件的
-`键码:值@距今毫秒` 历史；通过拔插或重启恢复时，`device shutdown` / `teardown` 日志也会带上这份快照。
+诊断日志每 1 秒对比内核真实按键状态与引擎内部状态。告警里包含 `physical_held`、`stale_mods`、
+`untracked_mods`、完整 `DeviceState`，以及最近 32 个按键事件的 `键码:值@距今毫秒` 历史；通过拔插或重启
+恢复时，`device shutdown` / `teardown` 日志也会带上这份快照。
+
+事件完整性（v0.4.8 起）：reader 自己解析原始 evdev 事件，不再依赖 evdev crate 的 SYN_DROPPED 补偿
+（它在非阻塞 fd 上会静默丢掉补偿事件，表现为"内核认为键已抬起、引擎永远按住"）。内核每次注入
+`SYN_DROPPED` 时，用 `EVIOCGKEY` 对"已经投递给引擎的键态"做差分，把丢掉的 press/release 按原顺序补回，
+日志形如 `evdev SYN_DROPPED: recovered lost key events from kernel state`。
+
+最后一道兜底：只有该设备 **≥2.5 秒没有任何按键事件**，且内核键态**连续 4 次采样都为空且完全一致**时，
+才会把引擎里残留的按键全部释放（日志 `reconciled latched key state`）。这保证正常打字（包括按住不放、
+自动重复、事件仍在管线中）永远不会被误释放。
 
 ## 卸载
 
