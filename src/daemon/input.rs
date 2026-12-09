@@ -78,6 +78,10 @@ impl ResyncReport {
 #[derive(Debug, Default)]
 pub struct KeyPump {
     delivered: BTreeSet<u16>,
+    /// Codes whose press the engine only knows because `resync` synthesized
+    /// it. The genuine press event may still be queued in a later fetch
+    /// chunk; it must be swallowed, not delivered as a second press.
+    synth_pressed: BTreeSet<u16>,
     /// KEY acts of the frame currently being assembled (evdev frames end at
     /// SYN_REPORT; only complete frames reach the engine).
     pending: Vec<Act>,
@@ -127,6 +131,15 @@ impl KeyPump {
             return false;
         }
         let value = ev.value();
+        if value == 0 {
+            // A release always reaches the engine (it is how the synthetic or
+            // genuinely lost press ends); it also retires the swallow entry.
+            self.synth_pressed.remove(&ev.code());
+        } else if value == 1 && self.synth_pressed.remove(&ev.code()) {
+            // The engine already pressed this code from EVIOCGKEY; this is
+            // the same physical transition arriving late in a later chunk.
+            return false;
+        }
         if (0..=2).contains(&value) {
             self.pending.push(Act {
                 code: ev.code(),
@@ -139,9 +152,16 @@ impl KeyPump {
     /// Re-align engine-visible key state with the kernel after SYN_DROPPED.
     ///
     /// `kernel` is EVIOCGKEY (authoritative device state). `upcoming_presses`
-    /// are codes whose real press event is still later in the same batch — a
+    /// are codes whose real press event is still later in the *same* batch — a
     /// synthetic press is skipped for those so a sequence rule (e.g. Cmd+Tab)
     /// does not fire twice.
+    ///
+    /// A real press can also sit in a *later* fetch chunk. Every synthetic
+    /// press is remembered in `synth_pressed` and the genuine event swallowed
+    /// when it arrives, so the engine sees exactly one press per physical
+    /// transition. (Keys held across a past-idle-budget grab are the one
+    /// exception: the engine never saw their physical press, so the synthetic
+    /// press is the only press it gets — intended.)
     pub fn resync(
         &mut self,
         kernel: &BTreeSet<u16>,
@@ -159,8 +179,12 @@ impl KeyPump {
             if !self.delivered.contains(&code) && !upcoming_presses.contains(&code) {
                 out.push(Act { code, value: 1 });
                 report.pressed.push(code);
+                self.synth_pressed.insert(code);
             }
         }
+        // Only codes the kernel still reports down can owe a duplicate
+        // swallow; a release ends that obligation.
+        self.synth_pressed.retain(|code| kernel.contains(code));
         self.delivered = kernel.clone();
         self.pending.clear();
         report
@@ -211,7 +235,9 @@ pub fn spawn_reader(
                 for (i, ev) in batch.iter().enumerate() {
                     acts.clear();
                     if pump.feed(*ev, &mut acts) {
-                        match dev.get_key_state() {
+                        // EVIOCGKEY is a cheap ioctl; one immediate retry
+                        // covers transient failures without stalling the pump.
+                        match dev.get_key_state().or_else(|_| dev.get_key_state()) {
                             Ok(state) => {
                                 let kernel: BTreeSet<u16> =
                                     state.iter().map(|key| key.0).collect();
@@ -498,6 +524,52 @@ mod tests {
 
         assert!(!pump.feed(key(29, 1), &mut out));
         assert!(!pump.feed(report(), &mut out));
+        assert_eq!(out, vec![Act { code: 29, value: 1 }]);
+    }
+
+    /// The genuine press may arrive in a *later* fetch chunk (evdev reads at
+    /// most 32 events at a time). It must be swallowed, not delivered as a
+    /// second press that could re-fire a sequence rule.
+    #[test]
+    fn synthetic_press_swallows_the_real_press_from_a_later_chunk() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(dropped(), &mut out);
+        assert!(pump.feed(report(), &mut out));
+        let rep = pump.resync(&kernel(&[29]), &kernel(&[]), &mut out);
+        assert_eq!(rep.pressed, vec![29]);
+        assert_eq!(out, vec![Act { code: 29, value: 1 }]);
+        out.clear();
+
+        // a later chunk finally delivers the genuine press
+        assert!(!pump.feed(key(29, 1), &mut out));
+        assert!(!pump.feed(report(), &mut out));
+        assert!(out.is_empty(), "duplicate press must be swallowed: {out:?}");
+
+        // its release still goes through
+        pump.feed(key(29, 0), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(out, vec![Act { code: 29, value: 0 }]);
+    }
+
+    #[test]
+    fn a_new_press_after_a_release_is_not_swallowed() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(dropped(), &mut out);
+        assert!(pump.feed(report(), &mut out));
+        pump.resync(&kernel(&[29]), &kernel(&[]), &mut out);
+
+        // synthetic press → genuine press swallowed → genuine release
+        pump.feed(key(29, 1), &mut out);
+        pump.feed(report(), &mut out);
+        pump.feed(key(29, 0), &mut out);
+        pump.feed(report(), &mut out);
+        out.clear();
+
+        // a fresh tap must be delivered normally
+        pump.feed(key(29, 1), &mut out);
+        pump.feed(report(), &mut out);
         assert_eq!(out, vec![Act { code: 29, value: 1 }]);
     }
 
