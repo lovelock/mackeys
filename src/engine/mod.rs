@@ -491,6 +491,24 @@ pub fn shutdown(state: &mut DeviceState) -> Vec<Out> {
     outv
 }
 
+/// Last-resort repair for a device the kernel reports as fully idle: every
+/// key the engine still believes is down must come back up.
+///
+/// The daemon only calls this after the device has delivered no events for
+/// `RECONCILE_QUIET` and EVIOCGKEY has returned an empty, unchanged key set
+/// across several consecutive samples — i.e. no key event can be in flight
+/// in the reader, the channel, or the uinput sink. Routing through `shutdown`
+/// keeps the usual termination semantics (combo teardown, auto-released mods,
+/// bound pairs, down_keys), so this cannot invent a release for a live key.
+pub fn reconcile_idle(state: &mut DeviceState) -> Vec<Out> {
+    let outv = shutdown(state);
+    // Sequence memory must not survive the repair: a stale `last_seq` would
+    // replay a transform on the next kernel autorepeat of that key.
+    state.pending_ignored = None;
+    state.last_seq = None;
+    outv
+}
+
 /// Public entry: drops kernel-autorepeat events, tracks pressed output keys.
 #[allow(clippy::too_many_arguments)]
 pub fn apply(
