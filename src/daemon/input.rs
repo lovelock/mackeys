@@ -87,11 +87,23 @@ pub struct KeyPump {
     pending: Vec<Act>,
     /// Inside a SYN_DROPPED window: discard every event until SYN_REPORT.
     dropping: bool,
+    /// Codes the kernel reported down at grab time. They have no press in
+    /// our stream, so their release is not a lost press.
+    held_at_start: BTreeSet<u16>,
 }
 
 impl KeyPump {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Seed the codes the kernel reports down at grab time.
+    pub fn with_held_at_start(held: BTreeSet<u16>) -> Self {
+        Self {
+            held_at_start: held,
+            ..Self::default()
+        }
     }
 
     /// Feed one raw evdev event. Completed, non-dropped key frames are
@@ -130,21 +142,49 @@ impl KeyPump {
         if self.dropping || ev.event_type() != EventType::KEY {
             return false;
         }
+        let code = ev.code();
         let value = ev.value();
-        if value == 0 {
-            // A release always reaches the engine (it is how the synthetic or
-            // genuinely lost press ends); it also retires the swallow entry.
-            self.synth_pressed.remove(&ev.code());
-        } else if value == 1 && self.synth_pressed.remove(&ev.code()) {
-            // The engine already pressed this code from EVIOCGKEY; this is
-            // the same physical transition arriving late in a later chunk.
-            return false;
+        match value {
+            0 => {
+                // A release always reaches the engine (it is how the synthetic
+                // or genuinely lost press ends); it also retires the swallow
+                // entry.
+                self.synth_pressed.remove(&code);
+                let started_down = self.held_at_start.remove(&code);
+                if !started_down
+                    && !self.delivered.contains(&code)
+                    && !self.pending.iter().any(|a| a.code == code && a.value == 1)
+                {
+                    // The kernel never sent us this press (the release proves
+                    // the key was down). Reconstruct the transition so the
+                    // character lands in its original position instead of
+                    // being dropped.
+                    tracing::debug!(code, "lost key press reconstructed at its release");
+                    self.pending.push(Act { code, value: 1 });
+                }
+            }
+            1 => {
+                self.held_at_start.remove(&code);
+                if self.synth_pressed.remove(&code) {
+                    // The engine already pressed this code from EVIOCGKEY; this
+                    // is the same physical transition arriving late in a later
+                    // chunk.
+                    return false;
+                }
+                if self.delivered.contains(&code) {
+                    // The kernel cannot report a press for a key it still
+                    // considers down, so the release ending the previous
+                    // press never reached us. End it now, before the new
+                    // press: otherwise the uinput core dedupes the repeated
+                    // press and the character is swallowed.
+                    tracing::debug!(code, "lost key release reconstructed before re-press");
+                    self.pending.push(Act { code, value: 0 });
+                }
+            }
+            _ => {}
         }
         if (0..=2).contains(&value) {
-            self.pending.push(Act {
-                code: ev.code(),
-                value,
-            });
+            self.pending.push(Act { code, value });
         }
         false
     }
@@ -185,7 +225,16 @@ impl KeyPump {
         // Only codes the kernel still reports down can owe a duplicate
         // swallow; a release ends that obligation.
         self.synth_pressed.retain(|code| kernel.contains(code));
-        self.delivered = kernel.clone();
+        let was_delivered = std::mem::replace(&mut self.delivered, kernel.clone());
+        // A press still sitting in the current batch has not reached the
+        // engine yet. Do not let the kernel snapshot mark it delivered:
+        // otherwise the genuine event looks like a lost release and the
+        // re-press repair would inject a spurious up/down pair.
+        for code in upcoming_presses {
+            if !was_delivered.contains(code) {
+                self.delivered.remove(code);
+            }
+        }
         self.pending.clear();
         report
     }
@@ -206,10 +255,17 @@ pub fn spawn_reader(
 
     grab_with_idle_wait(&mut dev, &info, &stop)?;
 
+    // Keys physically held at grab time have no press in our stream; their
+    // release must not be mistaken for a lost press.
+    let held_at_start: BTreeSet<u16> = dev
+        .get_key_state()
+        .map(|state| state.iter().map(|key| key.0).collect())
+        .unwrap_or_default();
+
     std::thread::Builder::new()
         .name(format!("mackeys-reader-{}", info.name))
         .spawn(move || {
-            let mut pump = KeyPump::new();
+            let mut pump = KeyPump::with_held_at_start(held_at_start);
             let mut batch: Vec<InputEvent> = Vec::with_capacity(64);
             let mut acts: Vec<Act> = Vec::new();
             let mut last_diagnostic_snapshot = Instant::now();
@@ -738,5 +794,105 @@ mod tests {
             out,
             vec![Act { code: 57, value: 1 }, Act { code: 57, value: 0 },]
         );
+    }
+
+    /// The kernel generated this press (EVIOCGKEY proves it) but the event
+    /// never reached the reader. The release must bring the character back
+    /// instead of silently dropping it.
+    #[test]
+    fn reconstructs_a_press_that_never_reached_the_reader() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        assert!(!pump.feed(key(18, 0), &mut out));
+        assert!(!pump.feed(report(), &mut out));
+        assert_eq!(
+            out,
+            vec![Act { code: 18, value: 1 }, Act { code: 18, value: 0 }]
+        );
+        assert!(pump.delivered.is_empty());
+    }
+
+    #[test]
+    fn a_press_and_release_in_the_same_frame_is_not_duplicated() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(key(18, 1), &mut out);
+        pump.feed(key(18, 0), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(
+            out,
+            vec![Act { code: 18, value: 1 }, Act { code: 18, value: 0 }]
+        );
+    }
+
+    /// A key held across the grab has no press in our stream; its release
+    /// must not type a phantom character.
+    #[test]
+    fn a_key_held_at_grab_time_does_not_type_a_phantom_character() {
+        let mut pump = KeyPump::with_held_at_start(kernel(&[18]));
+        let mut out = vec![];
+        pump.feed(key(18, 0), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(out, vec![Act { code: 18, value: 0 }]);
+    }
+
+    /// The kernel cannot report a press for a key it still considers down, so
+    /// a second press means the release was lost. Without the reconstructed
+    /// release the uinput core dedupes the press and swallows the character.
+    #[test]
+    fn reconstructs_a_lost_release_before_the_next_press() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(key(24, 1), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(out, vec![Act { code: 24, value: 1 }]);
+        out.clear();
+
+        pump.feed(key(24, 1), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(
+            out,
+            vec![Act { code: 24, value: 0 }, Act { code: 24, value: 1 }]
+        );
+        out.clear();
+
+        pump.feed(key(24, 0), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(out, vec![Act { code: 24, value: 0 }]);
+        assert!(pump.delivered.is_empty());
+    }
+
+    #[test]
+    fn autorepeat_does_not_trigger_a_repair() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(key(24, 1), &mut out);
+        pump.feed(report(), &mut out);
+        out.clear();
+        pump.feed(key(24, 2), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(out, vec![Act { code: 24, value: 2 }]);
+    }
+
+    /// The PR #8 swallow path must win over the re-press repair: the press
+    /// synthesized from EVIOCGKEY never had a release, so a late genuine
+    /// press is its duplicate, not a new transition.
+    #[test]
+    fn a_swallowed_press_after_resync_is_not_treated_as_a_new_press() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(dropped(), &mut out);
+        assert!(pump.feed(report(), &mut out));
+        let rep = pump.resync(&kernel(&[58]), &kernel(&[]), &mut out);
+        assert_eq!(rep.pressed, vec![58]);
+        out.clear();
+
+        // genuine press arrives late
+        pump.feed(key(58, 1), &mut out);
+        pump.feed(report(), &mut out);
+        assert!(out.is_empty(), "duplicate press must be swallowed");
+        pump.feed(key(58, 0), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(out, vec![Act { code: 58, value: 0 }]);
     }
 }
