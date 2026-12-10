@@ -156,6 +156,16 @@ journalctl --user -u mackeys -n 300 --no-pager \
 `SYN_DROPPED` 时，用 `EVIOCGKEY` 对"已经投递给引擎的键态"做差分，把丢掉的 press/release 按原顺序补回，
 日志形如 `evdev SYN_DROPPED: recovered lost key events from kernel state`。
 
+单事件丢失（v0.4.9 起）：实测内核键态已经变化，但 reader 的事件流偶尔会缺一个 press 或 release（且没有
+`SYN_DROPPED`）。这两种情况都能在事件边界上被确定性识别，并原地修复：
+
+- 收到 release 却从未见过对应 press → 说明 press 丢了，在该帧补发 press+release，字符按原位置补回；
+- 收到 press 但引擎认为该键仍按着 → 内核不会在按下状态重复发 press，说明 release 丢了，先补发 release
+  再转发 press，立刻解除粘滞并保住该字符（不必等下面的静默兜底）。
+
+两条规则都只依赖事件流本身，不采样内核快照，因此不会提前释放任何按键；grab 时就已按住的键会被单独
+记录，不会因为"没见过 press"而被误补出字符。
+
 最后一道兜底：只有该设备 **≥2.5 秒没有任何按键事件**，且内核键态**连续 4 次采样都为空且完全一致**时，
 才会把引擎里残留的按键全部释放（日志 `reconciled latched key state`）。这保证正常打字（包括按住不放、
 自动重复、事件仍在管线中）永远不会被误释放。
