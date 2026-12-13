@@ -6,6 +6,7 @@
 pub mod devices;
 pub mod enumerator;
 pub mod input;
+pub mod instance;
 pub mod sink;
 pub mod udevwatch;
 
@@ -260,7 +261,10 @@ pub fn run_daemon(
     per_device_kb: BTreeMap<String, u8>,
     excludes: Vec<String>,
 ) -> anyhow::Result<()> {
-    tracing::info!("mackeys daemon starting");
+    // Exactly one daemon may own the evdev grabs: a leftover instance would
+    // split/steal events and leave stale virtual devices behind.
+    let _instance = instance::InstanceLock::acquire()?;
+    tracing::info!(lock = %_instance.path().display(), "mackeys daemon starting");
     let (tx, rx) = mpsc::channel::<LoopMsg>();
     let stop = Arc::new(AtomicBool::new(false));
     let ctx = Arc::new(AtomicCtx::default());
