@@ -52,6 +52,9 @@ pub enum LoopMsg {
 const MAX_IDLE_WAIT: Duration = Duration::from_secs(5);
 const QUIET_PERIOD: Duration = Duration::from_millis(150);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How often the reader reconciles `delivered` against EVIOCGKEY. Only lost
+/// releases are repaired, never presses, and only after the ring was drained.
+const KERNEL_RECONCILE_INTERVAL: Duration = Duration::from_millis(100);
 const GRAB_TRIES: u32 = 9;
 const GRAB_DELAY_BASE: Duration = Duration::from_millis(200);
 const DIAGNOSTIC_KEY_STATE_INTERVAL: Duration = Duration::from_secs(1);
@@ -90,6 +93,9 @@ pub struct KeyPump {
     /// Codes the kernel reported down at grab time. They have no press in
     /// our stream, so their release is not a lost press.
     held_at_start: BTreeSet<u16>,
+    /// Codes released by [`KeyPump::reconcile_releases`] whose genuine release
+    /// may still arrive from the ring. That duplicate must be swallowed.
+    synth_released: BTreeSet<u16>,
 }
 
 impl KeyPump {
@@ -151,6 +157,11 @@ impl KeyPump {
                 // entry.
                 self.synth_pressed.remove(&code);
                 let started_down = self.held_at_start.remove(&code);
+                if self.synth_released.remove(&code) {
+                    // The genuine release raced one we synthesized from
+                    // EVIOCGKEY; the key is already up in the engine.
+                    return false;
+                }
                 if !started_down
                     && !self.delivered.contains(&code)
                     && !self.pending.iter().any(|a| a.code == code && a.value == 1)
@@ -165,6 +176,7 @@ impl KeyPump {
             }
             1 => {
                 self.held_at_start.remove(&code);
+                self.synth_released.remove(&code);
                 if self.synth_pressed.remove(&code) {
                     // The engine already pressed this code from EVIOCGKEY; this
                     // is the same physical transition arriving late in a later
@@ -235,8 +247,40 @@ impl KeyPump {
                 self.delivered.remove(code);
             }
         }
+        self.synth_released.clear();
         self.pending.clear();
         report
+    }
+
+    /// Release keys the kernel no longer reports down, and nothing else.
+    ///
+    /// The caller must have drained the device ring first (`fetch_events`), so
+    /// EVIOCGKEY is at least as new as everything we processed. A code still
+    /// in `delivered` but absent from `kernel` is therefore physically up: its
+    /// release was lost. A release that races this check is still in the ring;
+    /// it is remembered in `synth_released` and swallowed when it arrives.
+    ///
+    /// This never synthesizes a press and never touches a key the kernel still
+    /// reports down, so it cannot end a held key or replay a keystroke.
+    pub fn reconcile_releases(&mut self, kernel: &BTreeSet<u16>, out: &mut Vec<Act>) -> Vec<u16> {
+        let mut released = Vec::new();
+        for code in self.delivered.iter().copied() {
+            if kernel.contains(&code) {
+                continue;
+            }
+            // A release for this code is already being assembled into a frame;
+            // let the real one through instead of duplicating it.
+            if self.pending.iter().any(|a| a.code == code && a.value == 0) {
+                continue;
+            }
+            out.push(Act { code, value: 0 });
+            released.push(code);
+        }
+        for code in &released {
+            self.delivered.remove(code);
+            self.synth_released.insert(*code);
+        }
+        released
     }
 }
 
@@ -269,6 +313,7 @@ pub fn spawn_reader(
             let mut batch: Vec<InputEvent> = Vec::with_capacity(64);
             let mut acts: Vec<Act> = Vec::new();
             let mut last_diagnostic_snapshot = Instant::now();
+            let mut last_kernel_reconcile = Instant::now();
             'outer: loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -339,6 +384,34 @@ pub fn spawn_reader(
                         if tx.send(LoopMsg::Act(tag, *act)).is_err() {
                             tracing::warn!(tag, "main loop gone — reader exiting");
                             break 'outer;
+                        }
+                    }
+                }
+
+                if last_kernel_reconcile.elapsed() >= KERNEL_RECONCILE_INTERVAL {
+                    last_kernel_reconcile = Instant::now();
+                    match dev.get_key_state() {
+                        Ok(state) => {
+                            let kernel: BTreeSet<u16> =
+                                state.iter().map(|key| key.0).collect();
+                            acts.clear();
+                            let released = pump.reconcile_releases(&kernel, &mut acts);
+                            if !released.is_empty() {
+                                tracing::info!(
+                                    tag,
+                                    released = ?released,
+                                    "kernel key state is up; releasing stuck keys"
+                                );
+                                for act in &acts {
+                                    if tx.send(LoopMsg::Act(tag, *act)).is_err() {
+                                        tracing::warn!(tag, "main loop gone — reader exiting");
+                                        break 'outer;
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tracing::debug!(tag, error = %e, "kernel reconcile read failed")
                         }
                     }
                 }
@@ -894,5 +967,106 @@ mod tests {
         pump.feed(key(58, 0), &mut out);
         pump.feed(report(), &mut out);
         assert_eq!(out, vec![Act { code: 58, value: 0 }]);
+    }
+
+    /// A key the engine believes down while the kernel reports it up had its
+    /// release lost. Releasing it is safe: EVIOCGKEY is sampled after the ring
+    /// was drained, and a physically held key is always reported down.
+    #[test]
+    fn reconcile_releases_a_key_the_kernel_reports_up() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(key(42, 1), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(pump.delivered, kernel(&[42]));
+        out.clear();
+
+        let released = pump.reconcile_releases(&kernel(&[]), &mut out);
+        assert_eq!(released, vec![42]);
+        assert_eq!(out, vec![Act { code: 42, value: 0 }]);
+        assert!(pump.delivered.is_empty());
+    }
+
+    #[test]
+    fn reconcile_never_releases_a_key_the_kernel_still_holds() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(key(42, 1), &mut out);
+        pump.feed(report(), &mut out);
+        out.clear();
+
+        let released = pump.reconcile_releases(&kernel(&[42]), &mut out);
+        assert!(released.is_empty());
+        assert!(out.is_empty());
+    }
+
+    /// The reconcile path must never invent a press: a press can still be in
+    /// the ring, and replaying it would fire a rule twice.
+    #[test]
+    fn reconcile_never_synthesizes_a_press() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        let released = pump.reconcile_releases(&kernel(&[18, 42]), &mut out);
+        assert!(released.is_empty());
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn reconcile_skips_a_release_already_in_the_current_frame() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(key(42, 1), &mut out);
+        pump.feed(report(), &mut out);
+        out.clear();
+        pump.feed(key(42, 0), &mut out); // frame not closed yet
+
+        let released = pump.reconcile_releases(&kernel(&[]), &mut out);
+        assert!(released.is_empty(), "the pending release will be flushed");
+        assert!(out.is_empty());
+    }
+
+    /// Worst case of the ordering proof: the release was generated after the
+    /// ring was drained. The real event arrives right after our synthetic one
+    /// and must be swallowed, not replayed.
+    #[test]
+    fn the_release_that_raced_a_reconcile_is_swallowed() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(key(42, 1), &mut out);
+        pump.feed(report(), &mut out);
+        out.clear();
+
+        let released = pump.reconcile_releases(&kernel(&[]), &mut out);
+        assert_eq!(released, vec![42]);
+        out.clear();
+
+        pump.feed(key(42, 0), &mut out);
+        pump.feed(report(), &mut out);
+        assert!(out.is_empty(), "raced duplicate release must be swallowed");
+        assert!(pump.delivered.is_empty());
+    }
+
+    #[test]
+    fn a_new_press_retires_the_synthetic_release_marker() {
+        let mut pump = KeyPump::new();
+        let mut out = vec![];
+        pump.feed(key(42, 1), &mut out);
+        pump.feed(report(), &mut out);
+        out.clear();
+        let released = pump.reconcile_releases(&kernel(&[]), &mut out);
+        assert_eq!(released, vec![42]);
+        out.clear();
+
+        pump.feed(key(42, 1), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(out, vec![Act { code: 42, value: 1 }]);
+        out.clear();
+        pump.feed(key(42, 0), &mut out);
+        pump.feed(report(), &mut out);
+        assert_eq!(
+            out,
+            vec![Act { code: 42, value: 0 }],
+            "a genuine release after a new press must still reach the engine"
+        );
     }
 }

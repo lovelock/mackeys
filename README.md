@@ -166,6 +166,11 @@ journalctl --user -u mackeys -n 300 --no-pager \
 两条规则都只依赖事件流本身，不采样内核快照，因此不会提前释放任何按键；grab 时就已按住的键会被单独
 记录，不会因为"没见过 press"而被误补出字符。
 
+粘滞释放（v0.4.10 起）：reader 每 100ms 在**排空设备事件后**读一次 `EVIOCGKEY`；对"引擎认为按下、
+内核明确报告抬起"的键立即补发 release（日志 `kernel key state is up; releasing stuck keys`）。这条路径
+只补 release、从不补 press，内核仍按着的键永远不会被释放；唯一竞争情形是真实 release 已经在环形缓冲里，
+此时补发的 release 先到，随后到达的真实 release 被吞掉，不会重复。
+
 最后一道兜底：只有该设备 **≥2.5 秒没有任何按键事件**，且内核键态**连续 4 次采样都为空且完全一致**时，
 才会把引擎里残留的按键全部释放（日志 `reconciled latched key state`）。这保证正常打字（包括按住不放、
 自动重复、事件仍在管线中）永远不会被误释放。
